@@ -8,6 +8,8 @@ The ZIP includes the app. You don’t need Git or Python.
 
 **DLL NOTICE** — Joint Command automatically installs an unsigned, ReShade-based **dxgi.dll** in the game’s **binaries/x64** folder. To remove it, close GoH, open **Joint Commander**, then select **Settings → Uninstall**.
 
+All of Joint Command’s source code is public, including the [app](src) and the [DLL](native). Before installing, feel free to review the code yourself or ask an AI to review it.
+
 ## Quick setup
 
 1. **Everyone** — Add each other on Steam and enable the same mods. Open Gates of Hell once, then close it.
