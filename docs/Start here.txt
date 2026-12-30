@@ -1,0 +1,5 @@
+JOINT COMMAND   |   Windows x64   |   Gates of Hell 1.069.0 (DirectX 11)
+
+Close GoH, extract the ZIP and run Joint Command.exe on every PC. The host creates a campaign and shares the code. Friends choose Join, paste the code and pick a faction. Everyone opens Build Army, builds their army as in GoH and clicks Ready. The host clicks Open GOH, picks a map and clicks Confirm. Accept the Steam invite and keep Joint Command open until everyone gets their battle report.
+
+Joint Command installs an unsigned ReShade-based dxgi.dll. To remove it, close GoH and choose Settings > Uninstall.

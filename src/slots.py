@@ -1,0 +1,286 @@
+﻿from pathlib import Path
+import os,hashlib,tempfile,shutil,json
+from decimal import Decimal
+import re
+from conquest import Save,check,RESOURCES
+
+
+def fingerprint(path):
+    with open(path,'rb') as f:
+        return hashlib.file_digest(f,'sha256').hexdigest()
+
+
+def _atomic_text(path, text):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        new=Path(folder)/path.name
+        with new.open('w',encoding='utf8') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(new,path)
+
+
+def atomic_json(path, data):
+    _atomic_text(path,json.dumps(data,indent=2))
+
+
+class _ChangedBeforeCommit(ValueError):
+    pass
+
+
+def replace(local, updated, backups, before_commit=None, *, exact=False, connected=None):
+    """Preserve the chosen slot's name, and never replace a changed snapshot."""
+    path=local.path
+    check(not path.is_symlink() and path.suffix.lower()=='.sav','Choose a local campaign.')
+    check(local.digest==fingerprint(path),'Campaign changed. Refresh before syncing.')
+    backups.mkdir(parents=True,exist_ok=True)
+    name=local.info['name'].strip('"')
+    check(name and not any(c in name for c in '/\\:*?"<>|'),'Unsupported campaign name')
+    backup=backups/(local.digest+'.sav')
+    if not backup.exists():
+        with tempfile.TemporaryDirectory(dir=backups) as folder:
+            copy=Path(folder)/backup.name
+            with path.open('rb') as src,copy.open('xb') as dst:
+                shutil.copyfileobj(src,dst)
+                dst.flush()
+                os.fsync(dst.fileno())
+            check(fingerprint(copy)==local.digest,'Could not verify backup')
+            os.replace(copy,backup)
+    else:
+        check(fingerprint(backup)==local.digest,'Could not verify backup')
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        if exact:
+            # Undo must preserve the source digest used by saved drafts and transfers.
+            check(updated.info.get('name')==local.info['name'],'The backup belongs to a different campaign.')
+            new=Path(folder)/path.name
+            shutil.copyfile(updated.path,new)
+            check(fingerprint(new)==updated.digest,'The backup changed during restoration.')
+        else:
+            new=updated.write(Path(folder),name,updated.info,updated.army)
+        if before_commit:
+            with new.open('rb+') as f:
+                os.fsync(f.fileno())
+            before_commit(fingerprint(new))
+        if fingerprint(path)!=local.digest:
+            raise _ChangedBeforeCommit('The game just saved. Refresh and retry.')
+        # The only check after hashing is an in-memory connection check.
+        if connected and not connected():
+            raise _ChangedBeforeCommit('A player disconnected. Reconnect and select Ready again.')
+        os.replace(new,path)
+    return Save(path)
+
+
+def _matches(local,meta):
+    return _matches_path(local.path,meta)
+
+
+def _matches_path(path,meta):
+    return (meta.get('slot')==path.name and
+            meta.get('profile')==str(path.parent.resolve()))
+
+
+def _finish(state, change):
+    """Publish the session marker only after its matching slot was installed."""
+    active_file=state.with_name('active')
+    if change['operation']=='prepare':
+        _atomic_text(active_file,change['after'])
+    elif change['operation']=='return':
+        guest=Path(change['guest'])
+        check(guest.resolve().is_relative_to(state.parent.parent.resolve()) and
+              fingerprint(guest)==change['guest_digest'],
+              'Ally result changed. Check the session backups before returning armies.')
+        if 'results' in change:
+            for row in change['results']:
+                path=Path(row['path'])
+                check(path.resolve().is_relative_to(state.parent.parent.resolve()) and
+                      fingerprint(path)==row['digest'],'Player result changed. Check the session backups.')
+            atomic_json(state.with_name('returns.json'),change['results'])
+        _atomic_text(state.with_name('returned.txt'),str(guest))
+    elif change['operation']=='undo':
+        active_file.rename(state.with_name('cancelled'))
+    else:
+        raise ValueError('Unknown campaign update. Check the session backups.')
+
+
+def _update(local,updated,state,operation,guard=None,connected=None,**details):
+    journal=state.with_name('slot-change.json')
+    check(not journal.exists(),'A campaign update is pending. Refresh before continuing.')
+    change=dict(operation=operation,before=local.digest,**details)
+    def record(digest):
+        # A GOH menu/log check can take time. Run it before the final
+        # fingerprint so a concurrent game save always wins.
+        if guard:
+            guard()
+        change['after']=digest
+        atomic_json(journal,change)
+    try:
+        result=replace(local,updated,state.parent/'backups',before_commit=record,exact=operation=='undo',
+                       connected=connected)
+    except _ChangedBeforeCommit:
+        # Only this process knows the swap never happened. After a crash
+        # the next launch must instead check the live slot against the journal.
+        journal.unlink(missing_ok=True)
+        raise
+    _finish(state,change)
+    journal.unlink()
+    return result
+
+
+def reconcile(local,out):
+    """Finish an interrupted slot change without repeating a split or a swap."""
+    _reconcile_path(local.path,out)
+
+
+def _reconcile_path(path,out):
+    for journal in out.glob('Joint */slot-change.json'):
+        state=journal.with_name('commanders.json')
+        if not _matches_path(path,json.loads(state.read_text(encoding='utf8'))):
+            continue
+        change=json.loads(journal.read_text(encoding='utf8'))
+        marker={'prepare':'active','return':'returned.txt','undo':'cancelled'}[change['operation']]
+        if not state.with_name(marker).exists():
+            current=fingerprint(path) if os.path.lexists(path) else None
+            if current==change['after']:
+                _finish(state,change)
+            else:
+                check(current==change['before'],
+                      'Campaign changed during an interrupted update. Check the session backups.')
+        journal.unlink()
+
+
+def prepare_slot(local,path,guard=None,*,connected=None):
+    state=path.with_name('commanders.json')
+    meta=json.loads(state.read_text(encoding='utf8'))
+    meta.update(name=local.info['name'].strip('"'),slot=local.path.name,
+                original=local.digest,profile=str(local.path.parent.resolve()))
+    atomic_json(state,meta)
+    return _update(local,Save(path),state,'prepare',guard=guard,connected=connected)
+
+
+def publish_new(local,path,target,guard=None):
+    """Install the first combined roster without ever exposing a blank slot."""
+    state=path.with_name('commanders.json')
+    meta=json.loads(state.read_text(encoding='utf8'))
+    name=local.info['name'].strip('"')
+    check(target.name==local.path.name==name.lower()+'.sav','Unexpected campaign name.')
+    check(not os.path.lexists(target),'GOH already has a campaign with this name.')
+    # A crash after recording the first publication but before os.link leaves
+    # no slot for active() to reconcile. Resolve it while "before" is still None.
+    _reconcile_path(target,state.parent.parent)
+    target.parent.mkdir(parents=True,exist_ok=True)
+    backups=state.parent/'backups'
+    backups.mkdir(exist_ok=True)
+    backup=backups/(local.digest+'.sav')
+    shutil.copyfile(local.path,backup)
+    check(fingerprint(backup)==local.digest,'Planning save changed during preparation.')
+    meta.update(name=name,slot=target.name,original=local.digest,profile=str(target.parent.resolve()))
+    atomic_json(state,meta)
+    combined=Save(path)
+    journal=state.with_name('slot-change.json')
+    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+        new=combined.write(Path(folder),name,combined.info,combined.army)
+        change=dict(operation='prepare',before=None,after=fingerprint(new))
+        atomic_json(journal,change)
+        try:
+            if guard:
+                guard()
+            os.link(new,target)
+        except Exception:
+            journal.unlink()
+            raise
+        _finish(state,change)
+        journal.unlink()
+    return Save(target)
+
+
+def complete_return(battle,state,paths,guard=None):
+    """Retain P2's verified result before replacing the combined slot with P1."""
+    check(_matches(battle,json.loads(state.read_text(encoding='utf8'))),
+          'Battle belongs to another campaign slot.')
+    check(state.with_name('active').exists() and not state.with_name('returned.txt').exists(),
+          'This battle is no longer awaiting a return.')
+    host,*guests=map(Save,paths)
+    check(len(guests)+1==json.loads(state.read_text('utf8')).get('commanders',2),
+          'Missing player result.')
+    guest=guests[0]
+    results=[]
+    for index,save in enumerate(guests,2):
+        check(save.path.resolve().is_relative_to(state.parent.parent.resolve()) and
+              (len(guests)==1 or save.path.name.startswith(f'p{index} round ')),
+              'Unexpected player result path.')
+        results.append(dict(path=str(save.path.resolve()),digest=save.digest))
+    check(guest.path.resolve().is_relative_to(state.parent.parent.resolve()),
+          'Ally result is outside the session folder.')
+    return _update(battle,host,state,'return',guard=guard,guest=str(guest.path.resolve()),
+                   guest_digest=guest.digest,results=results)
+
+
+def lobby_copy(current,state,meta):
+    """GOH reserializes the combined army and rolls the seed on lobby creation."""
+    if (meta.get('format')!=4 or not _matches(current,meta) or not current.info['seed'].isdigit()
+            or current.digest==state.with_name('active').read_text()
+            or current.info['name'].strip('"').casefold()!=meta['name'].casefold()
+            or any(current.info.get(k)!=(meta.get('battle_mods',v) if k=='mods' else v)
+                   for k,v in meta['shared'].items() if k!='seed')
+            or any(Decimal(current.info[k])!=Decimal(meta['battle_start'][k]) for k in RESOURCES)
+            or [list(row) for row in current.army.rows]!=[row[:3] for row in meta['roster']]):
+        return False
+    export=state.with_name(state.parent.name.lower()+'.sav')
+    if not export.is_file():
+        return False
+    prepared=Save(export)
+    def map_layout(save):
+        return re.sub(r'\{reward\s+[^{}]+\}','',save.info['mapPoints'])
+    def entities(save):
+        return sorted(re.findall(r'\{(Human|Entity) "([^"]+)" (0x[\da-fA-F]+)',save.army.text()))
+    return (prepared.files==current.files and map_layout(prepared)==map_layout(current)
+            and entities(prepared)==entities(current))
+
+
+def verify_prepared(current,state):
+    if current.digest==state.with_name('active').read_text():
+        return True
+    meta=json.loads(state.read_text(encoding='utf8'))
+    if not lobby_copy(current,state,meta) or fingerprint(current.path)!=current.digest:
+        return False
+    if current.info['seed']!=meta['shared']['seed'] and meta.get('lobby_seed')!=current.info['seed']:
+        meta['lobby_seed']=current.info['seed']
+        atomic_json(state,meta)
+    return True
+
+
+def active(local,out):
+    reconcile(local,out)
+    for state in out.glob('Joint */commanders.json'):
+        if state.with_name('returned.txt').exists() or not state.with_name('active').exists():
+            continue
+        meta=json.loads(state.read_text(encoding='utf8'))
+        if _matches(local,meta):
+            if local.info['seed'] in (meta['shared'].get('seed'),meta.get('lobby_seed')):
+                return state
+            # A restarted or disconnected host may see the lobby only once.
+            # Record the validated map seed before the game overwrites it with a result.
+            if local.digest!=state.with_name('active').read_text() and verify_prepared(local,state):
+                return state
+
+
+def resolve_campaign(saved,target,out):
+    """Continue uses the original campaign seed even after a verified lobby rewrite."""
+    if not target.exists():
+        return saved,None
+    current=Save(target)
+    state=active(current,out)
+    seed=json.loads(state.read_text(encoding='utf8'))['shared']['seed'] if state else current.info['seed']
+    check(seed==saved.info['seed'],'A different GOH campaign uses this name. The save was left untouched.')
+    return current,state
+
+
+def restore(local,state):
+    meta=json.loads(state.read_text(encoding='utf8'))
+    current=Save(local.path)
+    check(_matches(current,meta) and current.digest==state.with_name('active').read_text(),
+          'The game changed this slot. Automatic undo is unavailable.')
+    original=Save(state.parent/'backups'/(meta['original']+'.sav'))
+    check(original.digest==meta['original'],'Invalid backup')
+    return _update(current,original,state,'undo')
