@@ -1,0 +1,37 @@
+# Local builds, test data and developer tools
+__pycache__/
+*.py[cod]
+*.spec
+*.exe
+*.zip
+*.sav
+*.log
+*.pdb
+*.obj
+.env
+.venv/
+.vscode/
+.idea/
+.pytest_cache/
+build/
+dist/
+out/
+/Updated/
+/FINAL_REVIEW.md
+/Preparation.png
+
+# The companion is generated from the installed game by src/joint_orders.py.
+/Workshop/
+/JointCommandCapacity/
+
+# Keep only the five images used by src/pack_views.py.
+/GOH_References/*
+!/GOH_References/Screenshots/
+/GOH_References/Screenshots/*
+!/GOH_References/Screenshots/02_Army_Preparation/
+!/GOH_References/Screenshots/04_Stages_and_Catalog/
+!/GOH_References/Screenshots/05_Research_and_Support/
+/GOH_References/Screenshots/*/*
+!/GOH_References/Screenshots/02_Army_Preparation/Army_Preparation ([123]).png
+!/GOH_References/Screenshots/04_Stages_and_Catalog/Stages_and_Catalog (2).png
+!/GOH_References/Screenshots/05_Research_and_Support/Support_Mortar_Staged.png

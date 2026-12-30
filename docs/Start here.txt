@@ -1,0 +1,20 @@
+JOINT COMMAND ONLINE   |   Windows x64   |   Gates of Hell 1.069.0 (DirectX 11)
+
+Extract the whole ZIP before starting. Everyone needs the same game version
+and mods. Add your friends on Steam, run Gates of Hell once, then close it.
+
+Run Joint Command Online.exe on every PC. It automatically installs an
+unsigned ReShade-based dxgi.dll in the game's binaries\x64 folder.
+To remove it, close the game and run Tools\Remove host runtime.cmd.
+
+HOST     Choose Host > New campaign, set the player count including yourself,
+         and click Continue. Send the same private code to all your friends.
+FRIENDS  Choose Join > Paste > Connect, then pick a faction.
+ALL      Choose Build Army, assign a squad to Stage I, and click Ready.
+HOST     Click Open GOH, pick a map and click Confirm. Start once everyone
+         has accepted their Steam invite and joined the lobby.
+
+Keep Joint Command open until everyone receives their battle report.
+To resume a campaign, choose Continue and share the new code.
+
+Help and source code: https://github.com/napo5000/Joint-Command
