@@ -6,7 +6,7 @@
 
 The ZIP includes the app. You don’t need Git or Python.
 
-**DLL NOTICE** — Joint Command automatically installs an unsigned, ReShade-based **dxgi.dll** in the game’s **binaries/x64** folder. To remove it, close GoH and select **Settings → Uninstall**.
+**DLL NOTICE** — Joint Command automatically installs an unsigned, ReShade-based **dxgi.dll** in the game’s **binaries/x64** folder. To remove it, close GoH, open **Joint Commander**, then select **Settings → Uninstall**.
 
 ## Quick setup
 
