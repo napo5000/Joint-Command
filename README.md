@@ -23,4 +23,4 @@ After the battle, finish the results screens and wait for everyone’s battle re
 
 [Player guide](docs/PLAYER_GUIDE.md) · [Build from source](docs/BUILD.md)
 
-**AI disclosure** — AI tools helped write the code, create UI icons and prepare the documentation.
+**AI disclosure** — AI tools helped with the code, UI icons and documentation.
