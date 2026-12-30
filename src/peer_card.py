@@ -8,12 +8,13 @@ import re
 from functools import lru_cache
 from app_paths import SCREENSHOTS
 
-KEYS=('mp','ap','rp','sp')
+from conquest import RESOURCES as KEYS, resource_keys
 
 
-def amounts(info):
-    if isinstance(info,dict) and all(re.fullmatch(r'-?\d{1,12}(?:\.\d{1,12})?',str(info.get(k))) for k in KEYS):
-        return {k:str(info[k]) for k in KEYS}
+def amounts(info,rules=None):
+    keys=resource_keys(rules)
+    if isinstance(info,dict) and all(re.fullmatch(r'-?\d{1,12}(?:\.\d{1,12})?',str(info.get(k))) for k in keys):
+        return {k:str(info[k]) for k in keys}
 
 
 @lru_cache(maxsize=1)
@@ -82,27 +83,30 @@ def refresh(app):
         label=app.card_states[index]
         text=app.remote_status if index else status(app)
         label.configure(text=('  ' if label['image'] else '')+text,fg='#98ce9d' if text=='Ready' else DIM)
-        for key in KEYS:
-            app.card_values[index,key].configure(text=' '+(display_points(values[key]) if values else '…'))
+        for key in resource_keys(getattr(app,'rules',None)):
+            app.card_values[index,key].configure(text=' '+(display_points(values[key]) if values and key in values else '…'))
 
 
-def cards(app,root,show_rosters=False):
-    app.card_states=[]
-    app.card_values={}
-    from conquest_menu import faction_flag
+def local_portrait(app):
     from peer_profile import local_profile,decode_profile
     if not hasattr(app,'self_profile'):
         try:
             app.self_profile=decode_profile(local_profile())
         except Exception:
             app.self_profile=('',None)
+    return app.self_profile
+
+
+def cards(app,root,show_rosters=False):
+    app.card_states=[]
+    app.card_values={}
     profile,side=identity(app.net)
     row=app.frame(root,fill='x',pady=app.u(10))
     for col in range(2):
         row.columnconfigure(col,weight=1,uniform='player')
         mine=col==0
         host=mine==(app.role=='host')
-        name,pixels=app.self_profile if mine else profile or ('',None)
+        name,pixels=local_portrait(app) if mine else profile or ('',None)
         name=name or ('You' if mine else display_name(app.ally_name) or 'Ally')
         army=app.local.info['army'] if mine and app.local else (app.faction.get() if mine else side)
         if mine and not app.local:
@@ -113,51 +117,60 @@ def cards(app,root,show_rosters=False):
         state=status(app) if mine else app.remote_status
         if not mine and (app.round_id or app.waiting or app.returned):
             state=status(app)
-        card=tk.Frame(row,bg=PANEL,padx=app.u(12),pady=app.u(11),highlightthickness=1,highlightbackground=RULE)
-        card.grid(row=0,column=col,sticky='nsew',padx=(0,app.u(5)) if mine else (app.u(5),0))
-        top=app.frame(card,fill='x')
-        size=app.u(48)
-        avatar=tk.Canvas(top,width=size,height=size,bg=EDGE,highlightthickness=0)
-        avatar.pack(side='left',padx=(0,app.u(10)))
-        if pixels:
-            image=Image.frombytes('RGB',(SIZE,SIZE),pixels).resize((size,size),Image.Resampling.LANCZOS)
-            avatar.photo=ImageTk.PhotoImage(image,master=avatar)
-            avatar.create_image(0,0,anchor='nw',image=avatar.photo)
-        else:
-            avatar.create_text(size//2,size//2,text=name[0].upper(),fill=ACCENT,font=app.font(26,True))
-        info=app.frame(top,fill='x',expand=True)
-        heading=app.frame(info,fill='x')
-        if host:
-            tk.Label(heading,text='HOST',fg=ACCENT,bg='#493323',font=app.font(11,True),
-                     padx=app.u(5),pady=app.u(2)).pack(side='right')
-        if mine and name!='You':
-            tk.Label(heading,text='YOU',fg=DIM,bg=PANEL,font=app.font(11,True)).pack(side='right',padx=app.u(3))
-        title=tk.Label(heading,text=name,bg=PANEL,fg=INK,font=app.font(17,True),anchor='w',width=1,padx=0,pady=0)
-        title.pack(side='left',fill='x',expand=True)
-        def trim(e,label=title,full=name):
-            from tkinter.font import Font
-            font=Font(root=label,font=label['font'])
-            s=full
-            while s and font.measure(s+('…' if s!=full else ''))>e.width-2:
-                s=s[:-1]
-            label.configure(text=s+('…' if s!=full else ''))
-        title.bind('<Configure>',trim)
-        line=app.frame(info,fill='x',pady=(app.u(3),0))
-        state_label=app.label(line,state,14,'#98ce9d' if state=='Ready' else DIM,side='left')
-        app.card_states.append(state_label)
-        if army:
-            faction_flag(app,state_label,army)
-        app.frame(card,EDGE,fill='x',pady=app.u(9)).configure(height=1)
-        grid=app.frame(card,fill='x')
-        for i,key in enumerate(KEYS):
-            grid.columnconfigure(i%2,weight=1,uniform='resource')
-            cell=tk.Frame(grid,bg=PANEL)
-            cell.grid(row=i//2,column=i%2,sticky='ew',pady=app.u(2))
-            resource_icon(app,cell,key)
-            app.label(cell,key.upper(),13,DIM,side='left')
-            app.card_values[col,key]=app.label(cell,' '+(display_points(values[key]) if values else '…'),17,INK,True,'left')
-        if show_rosters:
-            from ally_roster import Roster
-            roster=Roster(card,app,mine)
-            roster.pack(fill='x',pady=(app.u(9),0))
-            app.roster_views+= (roster,)
+        player_card(app,row,col,name,pixels,mine,host,army,state,values,show_rosters)
+
+
+def player_card(app,row,index,name,pixels,mine,host,army,state,values,show_rosters,*,preview=None):
+    """A commander and their army occupy one cell, in seat order for parties."""
+    from conquest_menu import faction_flag
+    card=tk.Frame(row,bg=PANEL,padx=app.u(12),pady=app.u(11),highlightthickness=1,highlightbackground=RULE)
+    card.grid(row=index//2,column=index%2,sticky='nsew',pady=(app.u(10) if index>=2 else 0,0),
+              padx=(app.u(5),0) if index%2 else (0,app.u(5)))
+    top=app.frame(card,fill='x')
+    size=app.u(48)
+    avatar=tk.Canvas(top,width=size,height=size,bg=EDGE,highlightthickness=0)
+    avatar.pack(side='left',padx=(0,app.u(10)))
+    if pixels:
+        image=Image.frombytes('RGB',(SIZE,SIZE),pixels).resize((size,size),Image.Resampling.LANCZOS)
+        avatar.photo=ImageTk.PhotoImage(image,master=avatar)
+        avatar.create_image(0,0,anchor='nw',image=avatar.photo)
+    else:
+        avatar.create_text(size//2,size//2,text=name[0].upper(),fill=ACCENT,font=app.font(26,True))
+    info=app.frame(top,fill='x',expand=True)
+    heading=app.frame(info,fill='x')
+    if host:
+        tk.Label(heading,text='HOST',fg=ACCENT,bg='#493323',font=app.font(11,True),
+                 padx=app.u(5),pady=app.u(2)).pack(side='right')
+    if mine and name!='You':
+        tk.Label(heading,text='YOU',fg=DIM,bg=PANEL,font=app.font(11,True)).pack(side='right',padx=app.u(3))
+    title=tk.Label(heading,text=name,bg=PANEL,fg=INK,font=app.font(17,True),anchor='w',width=1,padx=0,pady=0)
+    title.pack(side='left',fill='x',expand=True)
+    def trim(e,label=title,full=name):
+        from tkinter.font import Font
+        font=Font(root=label,font=label['font'])
+        s=full
+        while s and font.measure(s+('…' if s!=full else ''))>e.width-2:
+            s=s[:-1]
+        label.configure(text=s+('…' if s!=full else ''))
+    title.bind('<Configure>',trim)
+    line=app.frame(info,fill='x',pady=(app.u(3),0))
+    state_label=app.label(line,state,14,'#98ce9d' if state=='Ready' else DIM,side='left')
+    app.card_states.append(state_label)
+    state_label.army=army
+    if army:
+        faction_flag(app,state_label,army)
+    app.frame(card,EDGE,fill='x',pady=app.u(9)).configure(height=1)
+    grid=app.frame(card,fill='x')
+    for i,key in enumerate(resource_keys(getattr(app,'rules',None))):
+        grid.columnconfigure(i%2,weight=1,uniform='resource')
+        cell=tk.Frame(grid,bg=PANEL)
+        cell.grid(row=i//2,column=i%2,sticky='ew',pady=app.u(2))
+        resource_icon(app,cell,key)
+        app.label(cell,key.upper(),13,DIM,side='left')
+        app.card_values[index,key]=app.label(cell,' '+(display_points(values[key]) if values and key in values else '…'),17,INK,True,'left')
+    if show_rosters:
+        from ally_roster import Roster
+        roster=Roster(card,app,mine,preview,seat=index)
+        roster.pack(fill='x',pady=(app.u(9),0))
+        app.roster_views+= (roster,)
+    return card

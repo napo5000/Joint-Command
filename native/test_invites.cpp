@@ -29,6 +29,12 @@ int main(){
         return true;
     };
     Enter event{42,0,false,1};
+    // Turning invitations off for the next lobby also clears a pending one.
+    i.arm(guest,"Guest");
+    i.begin(0,"Guest");
+    i.listener.run(&event);
+    check(!registered && i.poll(200)==Result::Manual && calls==0);
+    i.cancel(); // Clear the simulated late callback before testing arm() directly.
     auto enter=[&]{
         i.arm(guest,"Guest");
         check(i.poll(100)==Result::Waiting);

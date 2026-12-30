@@ -1,6 +1,6 @@
 # Build Joint Command
 
-For a ready-to-play copy, [download the Windows ZIP](https://github.com/napo5000/Joint-Command/releases/latest/download/Joint-Command.zip).
+For a ready-to-play copy, [download the Windows ZIP](https://github.com/napo5000/Joint-Command/releases/download/v1.08/Joint-Command-1.08.zip).
 
 ## Windows build
 
@@ -12,7 +12,9 @@ py -3.12 -m venv .venv
 .\build.ps1 -Python .\.venv\Scripts\python.exe
 ```
 
-The build produces `out\dist\Joint Command.exe` and `out\dist\Joint-Command.zip`. The ZIP includes the executable, offline instructions, optional tools and runtime notices. Keep this asset name when creating a GitHub release so the download link continues to work.
+Before each release, update `VERSION` in [app_version.py](../src/app_version.py). The build uses that exact label in window titles, Windows file properties, the offline guide and the ZIP filename.
+
+The build produces `out\dist\Joint Command.exe` and a versioned download such as `out\dist\Joint-Command-1.01.zip`. The executable keeps its name so the tools inside the ZIP can launch it. When publishing, link the download buttons to the versioned asset and keep a copy named `Joint-Command.zip` for existing links.
 
 The app embeds the DLL in [Runtime](../Runtime), the campaign names and the five images used by [pack_views.py](../src/pack_views.py). The build checks the DLL against [the pinned hash](../src/native_release.py). To compile the DLL yourself, follow the [native build instructions](../native/README.md) first. They include the ReShade revision and C++ tests.
 
@@ -30,7 +32,9 @@ try {
 .\.venv\Scripts\python.exe -B src\manager.py --sandbox
 ```
 
-The sandbox uses temporary campaigns. **Open GOH** exports a test campaign to your game profile. For automated checks of the packaged app, use these flags on a PC with the supported game installed.
+Press **F8** in Joint Command, choose **2**, **3** or **4 players**, then select **Create sample lobby → Connect allies**. Switch windows with **Host** and **P2–P4**. Build each army yourself or use **Ready allies** and **Ready host**. Select **Simulate load → Finish battle** to check the separate results. The sandbox reads the active GoH mods and uses temporary profiles. **Open GOH** exports a real test campaign to your game profile.
+
+For automated checks of the packaged app, use these flags on a PC with the supported game installed.
 
 ```powershell
 $exe = Resolve-Path '.\out\dist\Joint Command.exe'

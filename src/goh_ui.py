@@ -61,13 +61,27 @@ class Skin:
             if path.exists():
                 self.packs[name]=ZipFile(path)
         for name in (ACTION,CARD,BODY):
-            try:
-                self.fonts[name]=Typeface(self.packs['interface'],name)
-            except (KeyError,ValueError,OSError,IndexError,TypeError):
-                pass
+            self.load_font(name)
         self.asset=lru_cache(200)(self.asset)
         self.face=lru_cache(900)(self.face)
         self.capture=lru_cache(5)(self.capture)
+
+    def read(self,path):
+        key=path.replace('\\','/').lower().lstrip('/').removeprefix('interface/')
+        # A missing layout may be masked by mod.info. Never resurrect it
+        # from a base archive outside the active stack.
+        if key in self.files.files or key.startswith('layout/') and key.endswith('.xml'):
+            return self.files.read(key)
+        return self.packs['interface' if key.startswith(('skin/','font/')) else 'pages'].read(path)
+
+    def load_font(self,name):
+        if name not in self.fonts:
+            from struct import error as StructError
+            try:
+                self.fonts[name]=Typeface(self,name)
+            except (KeyError,ValueError,OSError,IndexError,TypeError,StructError,ZeroDivisionError):
+                self.fonts[name]=None
+        return self.fonts[name]
 
     def close(self):
         for archive in self.packs.values():
@@ -77,7 +91,7 @@ class Skin:
 
     def asset(self,path):
         try:
-            data=self.files.read(path) if path in self.files.files else self.packs['interface' if path.startswith('skin/') else 'pages'].read(path)
+            data=self.read(path)
             return Image.open(BytesIO(data)).convert('RGBA')
         except (KeyError,OSError,ValueError):
             return None
@@ -95,8 +109,8 @@ class Skin:
                         return src.convert('RGB')
                     return src.crop(UNIT_VIEW).convert('RGB')
 
-    def face(self,text,style,size,color,width):
-        font=self.fonts.get(style)
+    def face(self,text,style,size,color,width,ellipsis=True):
+        font=self.load_font(style)
         if font and all(ord(c) in font.glyphs for c in text):
             ratio=size/font.cap
             def make(s):
@@ -111,7 +125,7 @@ class Skin:
                 ImageDraw.Draw(mask).text((-box[0],-box[1]),s,font=fallback,fill=255)
                 return mask
         mask=make(text)
-        if width and mask.width*ratio>width*1.25:
+        if ellipsis and width and mask.width*ratio>width*1.25:
             n=max(1,int(len(text)*width/(mask.width*ratio))-1)
             mask=make(text[:n].rstrip()+'..')
         mask=mask.resize((max(1,min(width or 10000,round(mask.width*ratio))),max(1,round(mask.height*ratio))),Image.Resampling.LANCZOS)
@@ -128,7 +142,7 @@ def sound_samples(root,name):
             source=archive.read('gui/'+name+'.wav')
         # GOH mixes IMA ADPCM and PCM. Apply gain once to decoded samples.
         samples,rate=sf.read(BytesIO(source),dtype='float32')
-        return samples*.375,rate
+        return samples*.1875,rate
     except (ImportError,KeyError,OSError,BadZipFile,ValueError,RuntimeError):
         return None
 
@@ -195,9 +209,9 @@ class Surface:
             img=img.resize(target,Image.Resampling.BILINEAR)
         self.img.paste(img,(self.u(x),self.u(y)),img if img.mode=='RGBA' else None)
 
-    def text(self,x,y,text,size=20,color=WHITE,style=BODY,anchor='l',limit=0):
+    def text(self,x,y,text,size=20,color=WHITE,style=BODY,anchor='l',limit=0,ellipsis=True):
         if not text:
             return
-        img=self.skin.face(str(text)[:160],style,max(8,self.u(size)),color,self.u(limit))
+        img=self.skin.face(str(text)[:160],style,max(8,self.u(size)),color,self.u(limit),ellipsis)
         offset={'l':0,'c':img.width//2,'r':img.width}[anchor]
         self.img.paste(img,(self.u(x)-offset,self.u(y)-img.height//2),img)

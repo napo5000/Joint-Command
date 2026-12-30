@@ -134,14 +134,14 @@ def submit(view,pid,path,digest,counts=(0,)*5,flags=0,registration='',ally='',in
 class Launch:
     """One explicit host request, bound to the prepared slot, round and process."""
     def __init__(self,save,meta,round_id,sandbox=False,ally='',invitee=0,*,allies=None,
-                 auto_load=True,auto_map=True):
+                 auto_load=True,auto_map=True,auto_invite=True):
         from joint_orders import registrations,intact
         self.path=save.path
         self.digest=save.digest
         self.next_battle=int(save.info['playedGames'])+1
         self.round_id=round_id
         self.ally=ally
-        self.invitee=0 if sandbox else invitee
+        self.invitee=0
         self.warning=''
         self.returning=False
         self.registration=meta.get('native','')
@@ -166,6 +166,10 @@ class Launch:
                 self.registration=''
                 self.counts=(0,)*5
             else:
+                # The DLL skips invitation listeners for zero Steam IDs.
+                # Keep the validated seat names and markers for squad control.
+                if not auto_invite:
+                    seats=[(name,0) for name,_ in seats]
                 self.ally,self.invitee=seats[0]
                 if n>1:
                     self.flags|=8

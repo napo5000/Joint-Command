@@ -158,6 +158,11 @@ def uninstall(root,out):
         notes.append(_remove_companion(root))
     except OSError as exc:
         notes.append(f'Could not remove the local companion. {exc}')
+    try:
+        from conversion import remove
+        remove(root)
+    except (OSError,ValueError) as exc:
+        notes.append(f'Kept the conversion package. {exc}')
     return ' '.join(filter(None,['Game integration uninstalled.',*notes]))
 
 

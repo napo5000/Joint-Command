@@ -41,9 +41,7 @@ def faction_flag(app,widget,code):
     files=getattr(app,'resources',None)
     if not files or not code:
         return
-    keys=[stem+code+ext for stem in ('pages/multi/flag_','pages/multi/load_flag_',
-          'pages/main/dynamic_campaign/progress_flag_','pages/main/dynamic_campaign/tooltip_flag_')
-          for ext in ('.tga','.png','.dds')]
+    from campaign_labels import flag_paths
     def draw(data):
         with Image.open(BytesIO(data)) as source:
             image=source.convert('RGBA')
@@ -57,7 +55,8 @@ def faction_flag(app,widget,code):
         widget.configure(image=widget.flag,compound='left',text='  '+widget['text'])
         return True
     try:
-        for key in sorted(keys,key=lambda k:files.files.get(k,(-1,))[0],reverse=True):
+        keys=flag_paths(files,code)
+        for key in keys:
             if key in files.files and draw(files.read(key)):
                 return
         with ZipFile(files.layers[0]/'interface/pages.pak') as pages:
@@ -97,13 +96,26 @@ def faction_row(app, row):
             frame.configure(bg=ACCENT if chosen else RULE)
             marker.configure(bg=GOLD if chosen else BG)
             control.configure(bg='#30231b' if chosen else BG, fg=ACCENT if chosen else INK)
+    if len(app.factions)>8 or any(len(name)>24 for name in app.factions):
+        flag=tk.Label(choices,bg=BG,text='')
+        flag.pack(side='left')
+        selection=tk.StringVar(choices,value=app.faction.get())
+        box=app.combo(choices,selection,list(app.factions),width=44)
+        box.pack_configure(fill='x',expand=True)
+        def change(event=None):
+            select(selection.get())
+            flag.configure(image='',text='')
+            faction_flag(app,flag,app.factions[selection.get()])
+        box.bind('<<ComboboxSelected>>',change)
+        change()
+        return
     for index, (name, code) in enumerate(app.factions.items()):
         choices.columnconfigure(index%columns, weight=1, uniform='armies')
         frame = tk.Frame(choices, padx=1, pady=1)
         frame.grid(row=index//columns, column=index%columns, sticky='nsew', padx=app.u(2), pady=app.u(2))
         marker = tk.Frame(frame, width=app.u(4))
         marker.pack(side='left', fill='y')
-        short = {'usa':'USA', 'rus':'USSR', 'eng':'Britain'}.get(code, name)
+        short = {'United States':'USA','Soviet Union':'USSR'}.get(name,name)
         control = tk.Button(frame, text=short, cursor='hand2', font=app.font(15, True),
                             relief='flat', bd=0, pady=app.u(6), activebackground=EDGE,
                             activeforeground=INK, command=menu_action(app.art_root,lambda n=name:select(n)))

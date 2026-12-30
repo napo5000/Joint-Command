@@ -72,6 +72,18 @@ class SlotTests(TestCase):
         prepared.write(self.out,'Home',dict(prepared.info,seed='1245'),prepared.army).replace(self.host.path)
         self.assertFalse(slots.verify_prepared(Save(self.host.path),self.state))
 
+    def test_lobby_rolls_risk_and_reward_then_all_squads_are_lost(self):
+        from conquest import Army
+        prepared=slots.prepare_slot(self.host,self.joint)
+        info=dict(prepared.info,seed='3819277253',
+                  mapPoints='{\r\n{risk high}\r\n{reward ammo}\r\n{name test}\r\n}')
+        prepared.write(self.out,'Home',info,prepared.army).replace(self.host.path)
+        lobby=Save(self.host.path)
+        self.assertTrue(slots.verify_prepared(lobby,self.state))
+        lobby.write(self.out,'Home',dict(info,playedGames='1'),Army()).replace(self.host.path)
+        returned=split(Save(self.host.path),self.state,self.out,[])
+        self.assertEqual([Save(p).info['seed'] for p in returned],[self.host.info['seed']]*2)
+
     def test_reopened_lobby_keeps_verified_seed_for_result_without_peer(self):
         prepared=slots.prepare_slot(self.host,self.joint)
         prepared.write(self.out,'Home',dict(prepared.info,seed='48312'),prepared.army).replace(self.host.path)

@@ -13,6 +13,7 @@ from slots import atomic_json
 class Automation:
     auto_load: bool = True
     auto_map: bool = True
+    auto_invite: bool = True
 
     @classmethod
     def read(cls, out):
@@ -21,10 +22,14 @@ class Automation:
         except FileNotFoundError:
             return cls()
         except (OSError, ValueError):
-            return cls(False, False)
+            return cls(False, False, False)
         if not isinstance(values, dict):
-            return cls(False, False)
-        return cls(values.get('auto_load') is True, values.get('auto_map') is True)
+            return cls(False, False, False)
+        # Previous builds always invited friends. Preserve that behavior only
+        # for a valid legacy file, never for a damaged or partial preference.
+        legacy = all(isinstance(values.get(key), bool) for key in ('auto_load', 'auto_map'))
+        return cls(values.get('auto_load') is True, values.get('auto_map') is True,
+                   values.get('auto_invite', legacy) is True)
 
     def change(self, out, field, enabled):
         choice = replace(self, **{field: enabled})
@@ -60,11 +65,13 @@ def draw(app, root, out):
     u = app.u
     def group(title):
         app.label(root, title, 20, ACCENT, True, pady=(0, u(6)))
-        box = app.frame(root, PANEL, pad=12, fill='x', pady=(0, u(14)))
+        box = app.frame(root, PANEL, pad=11, fill='x', pady=(0, u(10)))
         box.configure(highlightthickness=1, highlightbackground=EDGE)
         return box
 
     def toggle(key, title, detail):
+        if options.winfo_children():
+            app.frame(options, EDGE, fill='x', pady=u(8)).configure(height=1)
         row = app.frame(options, fill='x')
         active = getattr(app.automation, key)
         def select(value):
@@ -80,9 +87,9 @@ def draw(app, root, out):
         app.label(text, detail, 14, DIM, wrap=405, pady=(u(3), 0))
 
     options = group('HOST AUTOMATION')
-    toggle('auto_load', 'Load campaign save', 'Open the prepared save when you click Open GOH.')
-    app.frame(options, EDGE, fill='x', pady=u(11)).configure(height=1)
-    toggle('auto_map', 'Map selection and lobby', 'Open the map and start the co-op lobby after you confirm your choice.')
+    toggle('auto_load', 'Load campaign save', 'Load the prepared save with Open GOH.')
+    toggle('auto_map', 'Map selection and lobby', 'Open the lobby after you confirm a map.')
+    toggle('auto_invite', 'Auto Steam invites', 'Invite your party when the lobby opens.')
     if app.transfer.active:
         app.label(options, 'Changes apply next time you click Open GOH.', 14, GOLD, pady=(u(8), 0))
 

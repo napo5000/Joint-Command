@@ -18,7 +18,7 @@ class MenuAudio(TestCase):
                     samples,hz=sf.read(BytesIO(data.raw))
                     self.assertTrue(.9<=rate/hz<=1.1)
                     self.assertAlmostEqual(rate/hz,percent/100,delta=.0001)
-                    self.assertLessEqual(abs(samples-source*.375).max(),1/32768)
+                    self.assertLessEqual(abs(samples-source*.1875).max(),1/32768)
 
     def test_each_activation_samples_duration(self):
         root=game_root()

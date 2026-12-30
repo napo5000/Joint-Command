@@ -1,16 +1,17 @@
-"""Read-only stage lists inside the two commander cards."""
+"""Read-only cards for army stages and captured equipment."""
 from io import BytesIO
 import tkinter as tk
 from PIL import Image, ImageTk
 from army_builder import label
-from capacity import shared_unit, display_points
+from capacity import shared_unit, display_cp, display_points, unit_cp
 from conquest_menu import ACCENT, EDGE, INK, PANEL
 from peer_card import icons
 from planner import STAGES
 
 
 def deployment(save):
-    return tuple((key,stage) for key,stage,_ in save.army.rows if stage) if save else ()
+    # Stage zero is a real part of the army. Captures return here by default.
+    return tuple((key,stage) for key,stage,_ in save.army.rows) if save else ()
 
 
 def unlocked(save):
@@ -48,7 +49,7 @@ def decode(rows):
             return None
         key,stage=row
         if not (isinstance(key,str) and 0<len(key)<=160 and key.isprintable()
-                and type(stage) is int and 1<=stage<=6):
+                and type(stage) is int and 0<=stage<=6):
             return None
         result.append((key,stage))
     return tuple(result)
@@ -66,20 +67,29 @@ def groups(rows,rules,faction,extra,unlocks=()):
         # is available on older campaign saves without a research entry.
         if not items and stage!=1 and stage not in unlocks:
             continue
-        cap=economy.get('special','?') if stage==6 else economy['caps'][stage-1]
-        costs=[spec.get('cp') for _,spec in items if stage!=6 or 'sp' in spec]
-        used=str(sum(cp for cp in costs if cp is not None))
-        yield STAGES[stage],used+('+?' if None in costs else '')+'/'+display_points(cap),items
+        available=stage==6 or stage<=len(economy['caps'])
+        if not items and not available:
+            continue
+        cap=economy.get('special','?') if stage==6 else economy['caps'][stage-1] if available else None
+        costs=[unit_cp(spec,key) if 'cp' in spec else None
+               for key,spec in items if stage!=6 or 'sp' in spec]
+        used=display_cp(sum(cp for cp in costs if cp is not None))
+        yield STAGES[stage],used+('+?' if None in costs else '')+'/'+(display_points(cap) if cap is not None else '-'),items
+    if waves[0]:
+        # Reserve has no wave cap. Count the saved rows, even if a captured
+        # unit has no local price or CP entry.
+        n=len(waves[0])
+        yield STAGES[0],f'{n} unit' if n==1 else f'{n} units',waves[0]
 
 
-class Roster(tk.Frame):
-    def __init__(self,parent,app,mine,preview=None):
+class UnitGrid(tk.Frame):
+    def __init__(self,parent,app):
         super().__init__(parent,bg=PANEL)
-        self.mine=mine
-        self.preview=preview
         self.drag=None
         self.app=app
-        self.photos,self.names=app.__dict__.get('round_art',{}).get(mine,({},{})) if not app.resources else ({},{})
+        self.photos,self.names={},{}
+        self.counts={}
+        self.headers=[]
         self.shown=self.hovered=None
         u=app.u
         self.c=c=tk.Canvas(self,bg=PANEL,width=u(270),height=u(151),highlightthickness=0,
@@ -93,36 +103,8 @@ class Roster(tk.Frame):
         c.bind('<MouseWheel>',self.wheel)
         c.bind('<Motion>',self.hover)
         c.bind('<Leave>',self.hide)
-        self.helmet=ImageTk.PhotoImage(icons()['cp'].resize((u(20),u(22)),Image.Resampling.LANCZOS),
-                                       master=c) if 'cp' in icons() else None
-        self.refresh()
 
-    def refresh(self):
-        app=self.app
-        if self.preview:
-            faction,stages,unlocks=self.preview()
-        elif self.mine:
-            faction=app.local.info['army'] if app.local else app.factions.get(app.faction.get())
-            stages,unlocks=local_preview(app)
-        else:
-            faction=app.net.peer_faction or (app.other.info['army'] if app.other else None)
-            stages,unlocks=app.remote_stages,app.remote_unlocks
-        state=stages,unlocks,faction
-        if self.shown==state:
-            return
-        self.shown=state
-        self.tiles=[]
-        u=app.u
-        y=0
-        self.headers=[]
-        if stages is not None:
-            for stage,count,items in groups(stages,app.rules,faction,(app.host_units or {}).get(faction,{}),unlocks):
-                self.headers.append((y,stage,count))
-                y+=u(29)
-                for i,(key,spec) in enumerate(items):
-                    self.tiles.append((u(3+51*(i%5)),y+u(61)*(i//5),key,spec))
-                y+=u(61)*((len(items)+4)//5)
-        height=max(u(90),min(y,u(151)))
+    def set_height(self,y,height):
         self.height=height
         self.total=max(height,y)
         if y>height:
@@ -131,12 +113,6 @@ class Roster(tk.Frame):
             self.bar.pack_forget()
         self.c.configure(height=height,scrollregion=(0,0,0,self.total))
         self.paint()
-
-    def freeze(self):
-        names=self.app.resources.names()
-        self.names={key:names.get(key.lower()) or label(key) for _,_,key,_ in self.tiles}
-        self.photos={key:self.portrait(key,spec) for _,_,key,spec in self.tiles}
-        return self.photos,self.names
 
     def portrait(self,key,spec):
         if not self.app.resources:
@@ -167,6 +143,10 @@ class Roster(tk.Frame):
             if y>bottom or y+u(29)<top:
                 continue
             c.create_rectangle(0,y,width,y+u(26),fill='#34291f',outline='')
+            if stage==STAGES[0]:
+                c.create_text(u(8),y+u(13),anchor='w',text=stage,font=font(15,True),fill=ACCENT)
+                c.create_text(width-u(8),y+u(13),anchor='e',text=count,font=font(15),fill=INK)
+                continue
             c.create_rectangle(u(4),y+u(4),u(35),y+u(22),fill='#ac7a36',outline='#d4a96b')
             c.create_text(u(20),y+u(13),text=stage,font=font(15),fill=INK)
             if self.helmet:
@@ -183,6 +163,13 @@ class Roster(tk.Frame):
             else:
                 c.create_text(x+u(22),y+u(27),text=label(key)[:3],fill=INK,font=font(14,True))
             c.create_rectangle(x,y,x+u(44),y+u(55),outline=EDGE)
+            count=self.counts.get(key,1)
+            if count>1:
+                badge=c.create_text(x+u(42),y+u(53),anchor='se',text=f'×{count}',
+                                    font=font(13,True),fill=ACCENT,tags='quantity')
+                l,t,r,b=c.bbox(badge)
+                c.tag_lower(c.create_rectangle(l-u(2),t-u(1),r+u(2),b+u(2),
+                                               fill='#141210',outline=''),badge)
 
     def paint_bar(self,top):
         if self.total<=self.height:
@@ -213,6 +200,9 @@ class Roster(tk.Frame):
         self.paint()
 
     def wheel(self,event):
+        top,bottom=self.c.yview()
+        if (event.delta>0 and top<=0) or (event.delta<0 and bottom>=1):
+            return  # Let the lobby scroll to the next row of commanders.
         self.scroll('scroll',-round(event.delta*self.app.u(45)/120),'units')
         return 'break'
 
@@ -235,10 +225,85 @@ class Roster(tk.Frame):
                 left,t,right,b=c.bbox(text)
                 dy=y-u(9)-b if y-b>c.canvasy(0)+u(9) else y+u(60)
                 dy=max(c.canvasy(0)+u(5),min(dy,c.canvasy(c.winfo_height())-b-u(5)))
-                c.move(text,0,dy)
-                box=c.create_rectangle(left-u(6),t+dy-u(4),right+u(6),b+dy+u(4),
+                dx=0
+                if self.counts:
+                    # A short capture list has no header above the icon.
+                    # Place its name beside it so the picture stays visible.
+                    if x+u(62)+right-left<c.winfo_width():
+                        dx=x+u(54)-left
+                    elif x>right-left+u(18):
+                        dx=x-u(10)-right
+                    if dx:
+                        dy=max(c.canvasy(0)+u(5),min(y+(u(55)-b)//2,c.canvasy(c.winfo_height())-b-u(5)))
+                c.move(text,dx,dy)
+                box=c.create_rectangle(left+dx-u(6),t+dy-u(4),right+dx+u(6),b+dy+u(4),
                                        fill='#141210',outline=ACCENT,tags='tip')
                 c.tag_lower(box,text)
                 return
         if self.hovered:
             self.hide()
+
+
+class CaptureList(UnitGrid):
+    """A player's newly captured models, using the same portraits as their roster."""
+    def __init__(self,parent,app,captures):
+        super().__init__(parent,app)
+        self.counts=dict(captures)
+        rules=getattr(app,'rules',None) or {'factions':{}}
+        self.tiles=[]
+        u=app.u
+        columns=8
+        for i,key in enumerate(self.counts):
+            spec=rules.get('captures',{}).get(key) or shared_unit(rules,key) or {}
+            self.tiles.append((u(53*(i%columns)),u(61*(i//columns)),key,spec))
+        rows=max(1,(len(self.tiles)+columns-1)//columns)
+        self.set_height(u(61*rows-5),u(61*min(2,rows)-5))
+
+
+class Roster(UnitGrid):
+    def __init__(self,parent,app,mine,preview=None,*,seat=None):
+        super().__init__(parent,app)
+        self.mine=mine
+        self.seat=seat if seat is not None else int(not mine)
+        self.preview=preview
+        if not app.resources:
+            self.photos,self.names=app.__dict__.get('round_art',{}).get(self.seat,({},{}))
+        u,c=app.u,self.c
+        self.helmet=ImageTk.PhotoImage(icons()['cp'].resize((u(20),u(22)),Image.Resampling.LANCZOS),
+                                       master=c) if 'cp' in icons() else None
+        self.refresh()
+
+    def refresh(self):
+        app=self.app
+        if self.preview:
+            faction,stages,unlocks=self.preview()
+        elif self.mine:
+            faction=app.local.info['army'] if app.local else app.factions.get(app.faction.get())
+            stages,unlocks=local_preview(app)
+        else:
+            faction=app.net.peer_faction or (app.other.info['army'] if app.other else None)
+            stages,unlocks=app.remote_stages,app.remote_unlocks
+        state=stages,unlocks,faction
+        if self.shown==state:
+            return
+        self.shown=state
+        self.tiles=[]
+        u=app.u
+        y=0
+        self.headers=[]
+        if stages is not None:
+            for stage,count,items in groups(stages,app.rules,faction,(app.host_units or {}).get(faction,{}),unlocks):
+                self.headers.append((y,stage,count))
+                y+=u(29)
+                for i,(key,spec) in enumerate(items):
+                    self.tiles.append((u(3+51*(i%5)),y+u(61)*(i//5),key,spec))
+                y+=u(61)*((len(items)+4)//5)
+        # A single deployed row and its captured equipment fit together.
+        height=max(u(90),min(y,2*(u(29)+u(61))))
+        self.set_height(y,height)
+
+    def freeze(self):
+        names=self.app.resources.names()
+        self.names={key:names.get(key.lower()) or label(key) for _,_,key,_ in self.tiles}
+        self.photos={key:self.portrait(key,spec) for _,_,key,spec in self.tiles}
+        return self.photos,self.names

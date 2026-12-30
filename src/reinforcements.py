@@ -4,13 +4,12 @@ import tkinter as tk
 from PIL import ImageTk
 
 
-def window(count,cols,offset,forward):
+def window(count,cols,offset,forward,height=849):
     """Return the visible card range and the adjacent row in travel order."""
-    # A row intersects the viewport when its bottom is below 357 and
-    # its top is above 1206. Include partial cards at either edge.
-    top=368-offset
-    first=max(0,(357-top-213)//237+1)
-    stop=min((count+cols-1)//cols,(1206-top+236)//237)
+    # Card rows start eleven units inside the XML viewport.
+    top=11-offset
+    first=max(0,(-top-213)//237+1)
+    stop=min((count+cols-1)//cols,(height-top+236)//237)
     ahead=stop if forward else first-1
     return (range(first*cols,min(count,stop*cols)),
             range(ahead*cols,min(count,(ahead+1)*cols)) if ahead>=0 else range(0))
@@ -25,41 +24,45 @@ class Reinforcements:
         self.clips=[]
         self.visible={}
         self.entries=[]
+        self.ahead=[]
 
     def stop(self,p):
         if self.job is not None:
             p.after_cancel(self.job)
             self.job=None
 
-    def layout(self,p,x,width,cols,scrolling):
+    def layout(self,p,x,width,cols,scrolling,top,height):
         self.stop(p)
         if not scrolling:
             query=p.query.casefold()
             self.entries=[k for k,u in p.model.units.items() if not u.get('owned_only')
                           and ('sp' in u)==p.support and
                           (not query or query in (k+' '+p.title_for(k)).casefold())]
+            # Preserve the authored roster order within the two groups.
+            self.entries.sort(key=lambda k:k not in p.known)
         count=len(self.entries)
-        limit=max(0,((count+cols-1)//cols)*237-860)
+        limit=max(0,((count+cols-1)//cols)*237-height-11)
         off=p.offset['store']=min(limit,p.offset['store'])
         if off!=self.offset:
             self.forward=off>self.offset
         self.offset=off
-        p.bar('store',x+width-20,367,826,limit)
+        p.bar('store',x+width-20,top+10,height-23,limit)
         if not count:
-            p.a.text(x+width/2,726,'No matching units',20,'#99928b',anchor='c',limit=width-60)
-        shown,ahead=window(count,cols,off,self.forward)
+            p.a.text(x+width/2,top+height/2,'No matching units',20,'#99928b',anchor='c',limit=width-60)
+        shown,ahead=window(count,cols,off,self.forward,height)
         self.visible={}
         self.ahead=[]
         for j in (*shown,*ahead):
             key=self.entries[j]
             locked=key not in p.known
-            token=(key,locked,p.scale)
+            # A purchase, refund or undo can change the price color of other cards.
+            token=(key,locked,p.scale,not locked and p.model.recruitment_cost(key)[2]<0)
             if j in ahead:
                 self.ahead.append(token)
                 continue
             cx=x+10+j%cols*195
-            cy=368+j//cols*237-off
-            start,end=max(cy,357),min(cy+213,1206)
+            cy=top+11+j//cols*237-off
+            start,end=max(cy,top),min(cy+213,top+height)
             self.visible[token]=(cx,cy,start,end)
             tip=p.title_for(key)
             if locked:
@@ -91,7 +94,7 @@ class Reinforcements:
         until=perf_counter()+.003
         while self.pending:
             token,item=self.pending.pop(0)
-            key,locked,_=token
+            key,locked,_,_=token
             tile=p.card(key,locked,False,'store',key)
             self.photos[token]=ImageTk.PhotoImage(tile,master=p)
             if item is not None:
@@ -124,7 +127,7 @@ class Reinforcements:
         for token,(x,cy,start,end) in self.visible.items():
             if token not in self.photos:
                 continue
-            key,locked,_=token
+            key,locked,_,_=token
             tile=p.card(key,locked,False,'store',key)
             tile=tile.crop((0,p.a.u(start-cy),tile.width,p.a.u(end-cy)))
             image.paste(tile.resize((round(171*scale),max(1,round((end-start)*scale)))),

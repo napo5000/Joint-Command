@@ -1,4 +1,5 @@
 """Direct or relayed two-peer sessions. Peers also share a display name, portrait and faction."""
+from app_version import VERSION
 from peer_profile import local_profile, decode_profile, steam_id
 import base64
 import datetime as dt
@@ -22,7 +23,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
-from conquest import Army, Save, PERSONAL, RESOURCES, SHARED, check
+from conquest import Army, Save, PERSONAL, RESOURCES, SHARED, check, resource_keys
 
 RELAY = ('transit.magic-wormhole.io',4001)
 LIMIT = 128 * 1024**2
@@ -47,8 +48,8 @@ def addresses():
                   key=lambda ip: not ip.startswith(('192.168.', '10.'))) or ['127.0.0.1']
 
 
-def roster(save, follow):
-    fields = (*PERSONAL,*RESOURCES,*SHARED,'name')
+def roster(save, follow, *, rules=None):
+    fields = (*PERSONAL,*resource_keys(rules),*SHARED,'name')
     return dict(kind='army',info={k:save.info[k] for k in fields if k in save.info},
                 scene=save.army.text(),follow=follow)
 
@@ -143,6 +144,7 @@ class Session:
         self.done=threading.Event()
         self.peer=self.listener=self.transit=None
         self.route=self.identity=self.worker=None
+        self.version=VERSION
         self.shared=False
         self._reset_peer()
 
@@ -189,20 +191,20 @@ class Session:
                 sock.sendall(b'OK')
                 self.pump(sock)
                 return
-            target=self.route(sock)
-            if target is None or self.done.is_set():
+            routed=self.route(sock)
+            if routed is None or self.done.is_set():
                 return
-            sock.sendall(b'OK')
-            target.worker=target.start(target._run_guest,sock)
+            target,profile=routed
+            target.worker=target.start(target._run_guest,sock,profile)
             sock=None
         finally:
             if sock is not None:
                 sock.close()
 
-    def _run_guest(self,sock):
+    def _run_guest(self,sock,profile):
         with sock:
             try:
-                self.pump(sock)
+                self.pump(sock,profile)
             except Exception as exc:
                 if not self.done.is_set():
                     self.lost(exc)
@@ -333,7 +335,32 @@ class Session:
         if self.connected:
             self.out.put_nowait(dict(kind='faction',army=army))
 
-    def pump(self,sock):
+    def handshake(self,sock):
+        # The profile is the first frame on both old and new connections.
+        # Check the release before opening a seat or queuing a campaign.
+        try:
+            profile=local_profile()
+        except Exception:
+            profile={}
+        sock.sendall(frame(dict(profile,kind='profile',squad_share=1,version=self.version)))
+        length,=struct.unpack('!I',receive(sock,4))
+        check(0<length<=65536,'Invalid profile length')
+        remote=decode(receive(sock,length))
+        version=remote.get('version')
+        if remote.get('kind')!='profile' or version!=self.version:
+            if not isinstance(version,str) or not re.fullmatch(r'[0-9]{1,4}(?:\.[0-9]{1,4}){1,3}',version):
+                version='older or unknown'
+            reason=(f'Joint Command version mismatch (you {self.version}, peer {version}). '
+                    'Install the latest version on every PC, then reconnect.')
+            self._post(dict(kind='version_mismatch',reason=reason))
+            return None
+        return remote
+
+    def pump(self,sock,profile=None):
+        if profile is None:
+            profile=self.handshake(sock)
+            if profile is None:
+                return
         # A host can accept a replacement peer before the UI has handled the
         # previous disconnect. Keep the old outbox isolated until it catches up.
         while not self.events.empty():
@@ -345,6 +372,9 @@ class Session:
         sock.setblocking(False)
         self.out=SessionQueue(8)
         self._reset_peer()
+        self.peer_profile=decode_profile(profile)
+        self.peer_steam_id=steam_id(profile.get('steam_id'))
+        self.can_share=profile.get('squad_share')==1
         self.connected=True
         self._post(dict(kind='connected'))
         try:
@@ -357,11 +387,7 @@ class Session:
     def _exchange(self,sock):
         # One thread owns both directions of this TLS stream. Send bounded
         # chunks so two peers uploading large frames can still drain each other.
-        try:
-            profile=local_profile()
-        except Exception:
-            profile={'kind':'profile'}
-        outgoing=frame(dict(profile,squad_share=1))
+        outgoing=None
         incoming=bytearray()
         last_read=last_write=time.monotonic()
         while not self.done.is_set():
@@ -404,13 +430,9 @@ class Session:
                 last_read=time.monotonic()
 
     def _dispatch(self,msg):
-        if msg.get('kind')=='profile' and self.peer_profile is None:
-            self.can_share=msg.get('squad_share')==1
-            self.peer_steam_id=steam_id(msg.get('steam_id'))
-            self.peer_profile=decode_profile(msg)
-        elif msg.get('kind')=='faction':
+        if msg.get('kind')=='faction':
             army=msg.get('army')
-            if isinstance(army,str) and re.fullmatch('[a-z0-9_]{1,24}',army):
+            if isinstance(army,str) and re.fullmatch('[a-z0-9_-]{1,24}',army):
                 self.peer_faction=army
         elif msg.get('kind') in ('army','result','ready','received','cancelled','synced','sync_error','editing',
                                'seat','seat_id','board','prepare','accepted','declined','share_squad','share_reply','balances'):

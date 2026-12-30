@@ -1,5 +1,6 @@
 """Disposable, separate GOH profiles over the real session transport."""
 from decimal import Decimal
+import gc
 import time
 from types import SimpleNamespace
 import slots
@@ -15,8 +16,25 @@ from detection import GameState
 from slots import active
 
 
+def poll_transport(app):
+    # Match Manager.poll even on ticks with no inbound events.
+    if isinstance(app.net,party.Party):
+        app.net.flush()
+    while not app.net.events.empty():
+        app.event(app.net.events.get_nowait())
+
+
 class PartyTests(unittest.TestCase):
     def setUp(self):
+        # Finalize Tk variables from the previous disposable windows on the
+        # UI thread, before a socket worker can trigger cyclic collection.
+        gc.collect()
+        # These windows never run Tk's mainloop or its idle collection.
+        # Keep new widget cycles off the socket threads until shutdown too.
+        if gc.isenabled():
+            gc.disable()
+            self.addCleanup(gc.enable)
+        self.addCleanup(gc.collect)
         f=test_conquest.TestCommand()
         f.setUp()
         self.addCleanup(f.doCleanups)
@@ -49,9 +67,9 @@ class PartyTests(unittest.TestCase):
         deadline=time.monotonic()+10
         while not until():
             for app in self.apps:
-                while not app.net.events.empty():
-                    msg=app.net.events.get_nowait()
-                    app.event(msg)
+                poll_transport(app)
+            if until():
+                return
             if time.monotonic()>deadline:
                 self.fail([(app.seat,app.note,app.error,app.ready,app.sent,app.preparing) for app in self.apps])
             time.sleep(.01)
@@ -163,6 +181,11 @@ class PartyTests(unittest.TestCase):
         self.drain(lambda:not h.waiting)
         self.assertTrue(h.record.with_name('delivered').exists())
         self.assertIsNone(active(h.local,self.out))
+        # The host already has verified results. Show all armies even before
+        # anyone opens the next planner or re-advertises their balances.
+        expected=[tuple((key,stage) for key,stage,_ in a.local.army.rows) for a in self.apps]
+        self.assertEqual([r.shown[0] for r in h.roster_views],expected)
+        party.update_board(h)
         for a in self.apps:
             self.assertEqual(a.local.info['playedGames'],'1')
             self.assertEqual(Decimal(a.local.info['mp']),Decimal(1320)/n-price)
@@ -171,6 +194,7 @@ class PartyTests(unittest.TestCase):
         h.auto_sync(103)
         self.drain(lambda:all(g.other and g.other.info['playedGames']=='1' for g in self.apps[1:]))
         self.assertTrue(all(a.party_size==n for a in self.apps))
+        self.drain(lambda:all([r.shown[0] for r in a.roster_views]==expected for a in self.apps))
 
         # Verify the host and guests can actually merge the next round.
         for a in self.apps:
@@ -300,26 +324,31 @@ class PartyTests(unittest.TestCase):
     def test_targeted_share(self):
         h=self.lobby(4)
         _,a,b,c=self.apps
-        with patch('squad_share.confirm',return_value=True), patch.object(m.Planner,'grab_set'):
+        choices=iter([3,1,0,3,2,0])
+        menus=[]
+        def select(editor,panel):
+            rows=[w for w in panel.winfo_children() if isinstance(w,m.tk.Button)]
+            by_seat={int(w['text'].strip()[1])-1:w for w in rows}
+            menus.append(list(by_seat))
+            by_seat[next(choices)].invoke()
+        with patch.object(m.Planner,'wait_window',select), patch.object(m.Planner,'grab_set'):
             for p in (a,b,c):
                 p.build_army()
             a.planner.model.recruit('single_officer(usa)',0)
-            a.share_target=3
             a.share_squad(a.planner,0)
             self.drain(lambda:not a.planner.model.sharing)
             self.assertFalse(a.planner.model.army.rows)
             self.assertFalse(b.planner.model.army.rows)
             self.assertEqual(c.planner.model.army.rows[0][:2],('single_officer(usa)',0))
             h.open_host_planner()
-            c.share_target=0
             c.share_squad(c.planner,0)
             self.drain(lambda:not c.planner.model.sharing)
             self.assertEqual(h.planner.model.army.rows[0][:2],('single_officer(usa)',0))
-            h.share_target=2
             h.share_squad(h.planner,0)
             self.drain(lambda:not h.planner.model.sharing)
             self.assertEqual(b.planner.model.army.rows[0][:2],('single_officer(usa)',0))
             self.assertFalse(h.planner.model.army.rows)
+            self.assertEqual(menus,[[0,2,3],[1],[0,1,2],[3],[1,2,3],[0]])
             for p in self.apps:
                 p.finish_planning(p.planner,False)
 
@@ -352,6 +381,44 @@ class PartyTests(unittest.TestCase):
 
 
 class BroadcastTests(unittest.TestCase):
+    def test_rejoin_previews_belong_to_one_campaign_snapshot(self):
+        seat=party.Seat(transport.Session(),True)
+        seat.link.connected=True
+        net=party.Party.__new__(party.Party)
+        net.seats={1:seat}
+        app=SimpleNamespace(net=net,waiting=None,party_size=3)
+        party.send_campaign(app,dict(kind='army',snapshot='after'),None)
+        seat.stages=(('captured_gun',0),)
+        seat.balances={'mp':'12'}
+        party.send_campaign(app,dict(kind='army',snapshot='after'),None,only=1)
+        self.assertEqual(seat.stages,(('captured_gun',0),))
+        self.assertEqual(seat.balances,{'mp':'12'})
+        party.send_campaign(app,dict(kind='army',snapshot='new'),None)
+        self.assertEqual(seat.stages,())
+        self.assertIsNone(seat.balances)
+
+    def test_next_campaign_retries_without_another_inbound_event(self):
+        net=party.Party.__new__(party.Party)
+        net.listener=transport.Session()
+        net.events=net
+        net.seats={i:party.Seat(transport.Session(),True) for i in range(1,4)}
+        for s in net.seats.values():
+            s.link.connected=True
+        busy=net.seats[2].link.out
+        for _ in range(busy.maxsize):
+            busy.put_nowait(dict(kind='synced'))
+        app=SimpleNamespace(net=net,waiting=None,party_size=4)
+        party.send_campaign(app,dict(kind='army',snapshot='next'),None)
+        self.assertEqual(len(net.seats[2].pending),1)
+        for _ in range(busy.maxsize):
+            self.assertEqual(busy.get_nowait()['kind'],'synced')
+        poll_transport(app)
+        for i,s in net.seats.items():
+            self.assertEqual(s.link.out.get_nowait(),dict(kind='army',snapshot='next',
+                             seat=i,commanders=4,protocol=3))
+            self.assertTrue(s.link.out.empty())
+            self.assertFalse(s.pending)
+
     def test_busy_seat_cannot_block_cancellation_or_round_confirmation(self):
         net=party.Party.__new__(party.Party)
         net.seats={i:party.Seat(transport.Session(),True,object(),str(i),True) for i in range(1,4)}

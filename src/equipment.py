@@ -3,12 +3,14 @@ import re
 from functools import lru_cache
 from pathlib import PurePosixPath
 import numpy as np
+from specifications import Stuff, includes, preset_reader, substitute
 
 GROUPS=('Damage Table','Range Accuracy','Burst Accuracy')
 
 
 def table(text,key):
-    match=re.search(r'\{'+key+r'\s+((?:\{\s*[\d.]+\s+[\d.]+\s*\}\s*)+)\}',text,re.I)
+    matches=list(re.finditer(r'\{'+key+r'\s+((?:\{\s*[\d.]+\s+[\d.]+\s*\}\s*)+)\}',text,re.I))
+    match=matches[-1] if matches else None
     return [(float(x),float(y)) for x,y in re.findall(r'\{\s*([\d.]+)\s+([\d.]+)\s*\}',match[1])] if match else []
 
 
@@ -25,46 +27,57 @@ def expand(text,definitions,depth=0):
         body=definitions.get(m[1])
         if not body:
             return m[0]
-        params=dict(re.findall(r'(\w+)\(([\d.]+)\)',m[2]))
-        if 'args' in m[2]:
-            params.update({str(i):v for i,v in enumerate(m[2].partition('args')[2].split())})
-        body=re.sub(r'%(\w+)',lambda v:params.get(v[1],v[0]),body)
+        body=substitute(body,m[2])
         body=re.sub(r'\(\*\s*([\d.]+)\s+([\d.]+)\)',lambda v:str(float(v[1])*float(v[2])),body)
         return expand(body,definitions,depth+1)
     return re.sub(r'\("([^"]+)"((?:[^()]|\([^()]*\))*)\)',replace,text)
 
 
-class Equipment:
-    def __init__(self,files,names):
-        self.files=files
-        self.names=names
-        self.paths={}
-        for p in sorted(files.files,key=lambda k:files.files[k][0]):
-            if p.startswith('set/stuff/'):
-                self.paths[p.rsplit('/',1)[-1]]=p
-        self.details=lru_cache(128)(self.details)
+def multiplayer(text):
+    """Remove single-player overrides, including nested macro calls."""
+    start=depth=0
+    parts=[]
+    for token in re.finditer(r'\(mod\s+not\s+"mp"|"(?:[^"\\]|\\.)*"|[()]',text,re.I):
+        if not depth:
+            if len(token[0])>1 and token[0].startswith('('):
+                parts.append(text[start:token.start()])
+                depth=1
+        elif token[0].startswith('('):
+            depth+=1
+        elif token[0]==')':
+            depth-=1
+            if not depth:
+                start=token.end()
+    return ''.join(parts)+text[start:]
 
-    def read(self,path):
-        if path not in self.files.files:
-            return ''
-        return re.sub(r';[^\n]*','',self.files.read(path).decode('latin1'))
+
+class Equipment(Stuff):
+    def __init__(self,files,names):
+        super().__init__(files)
+        self.names=names
+        self.definitions=preset_reader(files)
+        self.details=lru_cache(128)(self.details)
+        self.entity=lru_cache(256)(self.entity)
+
+    def entity(self,item):
+        """Stuff IDs identify inventory entries, while entity IDs identify their models."""
+        for raw in self.hierarchy(item):
+            names=re.findall(r'\{entity\s+"([^"]+)"',raw,re.I)
+            if names:
+                return names[-1].lower()
+        return self.item_key(item)
 
     def details(self,item):
-        path=self.paths.get(item,'')
-        folder=str(PurePosixPath(path).parent)
-        raw=self.read(path)
-        hierarchy=[raw]
-        for _ in range(5):
-            parent=re.search(r'\{from\s+"pattern ([^"]+)"',hierarchy[0])
-            if not parent:
-                break
-            data=self.read(self.paths.get(parent[1]+'.pattern',''))
-            if not data or data in hierarchy:
-                break
-            hierarchy.insert(0,data)
-        presets=self.read('set/small_firearms_accuracy.inc')+'\n'+self.read(folder+'/.presets')
-        definitions=dict(re.findall(r'\(define\s+"([^"]+)"(.*?)^\s*\)',presets,re.M|re.S))
-        text=expand('\n'.join(hierarchy),definitions)
+        blocks=[]
+        for path,raw in reversed(list(self.sources(item))):
+            # A variant may inherit from another weapon family with different
+            # definitions for the same macro name.
+            folder=str(PurePosixPath(path).parent)
+            definitions=self.definitions('set/small_firearms_accuracy.inc')|self.definitions(folder+'/.presets')
+            for target in includes(raw,path):
+                definitions.update(self.definitions(target))
+            blocks.append(expand(raw,definitions))
+        text=multiplayer('\n'.join(blocks))
         def last(pattern,default=''):
             matches=re.findall(pattern,text,re.I)
             return matches[-1] if matches else default
@@ -77,18 +90,31 @@ class Equipment:
             rpm=60/period if period else number(r'rpm\((\d+\.?\d*)')
         speed=number(r'\{speed\s+(\d+\.?\d*)') or number(r'mps\((\d+\.?\d*)')
         damage=number(r'(?:\{healthDamage\s+|"human health"\s+damage\()(\d+\.?\d*)')
-        distance=number(r'\{range\s+(\d+\.?\d*)')
+        distance=number(r'\{(?:range|maxRange)\s+(\d+\.?\d*)')
         mass=number(r'\{mass\s+(\d+\.?\d*)')
         reload_time=number(r'\{rechargeTime\s+(\d+\.?\d*)') or number(r'seconds\((\d+\.?\d*)')
-        ammo,count=last(r'\{filling\s+"ammo ([^"]+)"\s+(\d+)',('',''))
+        ammo,count=last(r'\{filling\s+"([^"]+)"(?:\s+(\d+))?',('',''))
         rows=[]
+        # Some non-firearms use a bullet pattern for their animation and targeting.
+        # Its dummy ammunition and long-distance spread aren't usable weapon stats.
+        if (re.search(r'\{tag\s+"[^"]*\bmelee_type\b',text,re.I) or
+                count=='0' and re.search(r'\{tag\s+"[^"]*\bfield_glass\b',text,re.I)):
+            for label,value,unit in [('Maximum Range',distance,'m'),('Weight',mass,'kg')]:
+                if value:
+                    rows.append((label,f'{value:g} {unit}',''))
+            if rows:
+                return rows,{}
+        if re.match(r'\s*\{item\b',text,re.I) and ammo:
+            rows.append(('Contents',self.names.get(ammo,ammo.replace('_',' '))+' × '+count,''))
+            ammo=count=''
+        ammo=ammo.removeprefix('ammo ').removesuffix(' ammo')
         if ammo:
             rows.append(('Calibre',self.names.get(ammo,ammo.replace('_',' ')),''))
         elif calibre:=last(r'\{calibre\s+([\d.]+)'):
             rows.append(('Calibre',calibre+' mm',''))
         for name,v,fmt in [('Rate of Fire',rpm,'{:.0f} RPM'),('Muzzle Speed',speed,'{:g} m/s'),
                            ('Health Damage',damage,'{:.1f} HP'),('DPS',rpm*damage/60 if rpm and damage else None,'{:.0f} HP'),
-                           ('Magazine Size',count,'{}'),('Reload Time',reload_time,'{:.0f} s'),
+                           ('Magazine Size',count,'{}'),('Reload Time',reload_time,'{:g} s' if reload_time and reload_time<1 else '{:.0f} s'),
                            ('Maximum Range',distance,'{:g} m'),('Weight',mass,'{:.1f} kg')]:
             if v:
                 rows.append((name,fmt.format(v),''))

@@ -3,11 +3,13 @@ from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 from decimal import Decimal
 from collections import defaultdict
+from copy import copy
 import json
 import hashlib
 import re
 import time
 import uuid
+import mod_stack
 import shutil
 from capacity import COMMANDERS, commander_count, reserved, reward_shares, validate_party
 
@@ -15,6 +17,20 @@ RESOURCES = ('mp', 'ap', 'rp', 'sp')
 PERSONAL = ('army', 'unlockedResearch')
 SHARED = ('version', 'gameVersion', 'mods', 'enemyArmy', 'region', 'duration',
           'difficulty', 'resources', 'playedGames')
+
+
+def resource_keys(rules=None):
+    """Only the local mounted tier can opt a status field into sharing."""
+    starts=(rules or {}).get('economy',{}).get('start',{})
+    extra=tuple(key for key in starts if key not in RESOURCES)
+    if not extra:
+        return RESOURCES
+    reserved_fields={key.lower() for key in (*PERSONAL,*SHARED,'seed','mapPoints','name','timestamp',
+                     'attacking','fogofwar','manualControlMode','wonGames','roundsHistory','commanders')}
+    for key in extra:
+        check(re.fullmatch(r'[a-z][a-z0-9_]{0,31}',key) and key not in reserved_fields,
+              'Invalid resource name in the campaign tier: '+key)
+    return (*RESOURCES,*extra)
 
 
 def deployment(host, guest, followups=(None,None)):
@@ -34,6 +50,7 @@ def _deployment(commanders, followups):
 
 
 HEX = re.compile(r'\b0x[0-9a-fA-F]+\b')
+QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
 DEAD = '0xffffffff'
 MID = re.compile(r'\{MID (\d+)\}')
 SQUAD = re.compile(r'\{"([^"]+)" "(?:stage_([1-5]|specials)|)"((?:\s+0x[\da-fA-F]+)+)\}')
@@ -42,6 +59,10 @@ SQUAD = re.compile(r'\{"([^"]+)" "(?:stage_([1-5]|specials)|)"((?:\s+0x[\da-fA-F
 def check(ok, reason):
     if not ok:
         raise ValueError(reason)
+
+
+def same_setting(key, a, b):
+    return mod_stack.matches(a,b) if key=='mods' else a==b
 
 
 def blocks(text, root):
@@ -72,7 +93,7 @@ def wrap(root, parts, indent=1):
 
 
 def refs(s):
-    return set(HEX.findall(re.sub(r'"[^"]*"', '', s))) - {DEAD}
+    return set(HEX.findall(QUOTED.sub('', s))) - {DEAD}
 
 
 def row(name, stage, ids):
@@ -169,12 +190,18 @@ class Army:
             new = next(free, None)
             check(new, 'No remaining entity IDs')
             remap[old] = new
-        right = re.sub(r'"[^"]*"|\b0x[\da-fA-F]+\b', lambda m: remap.get(m[0], m[0]), right)
-        used = set(MID.findall(left))
-        incoming = set(MID.findall(right))
-        base = max(map(int, used | incoming), default=0) + 1
-        mids = {k: str(base+i) for i, k in enumerate(sorted(used & incoming))}
-        rhs = Army(MID.sub(lambda m: '{MID ' + mids.get(m[1], m[1]) + '}', right))
+        used = set(MID.findall(QUOTED.sub('',left)))
+        incoming = set(MID.findall(QUOTED.sub('',right)))
+        # Ledger indices are 16-bit. A high mod MID must not push every
+        # colliding guest or reserve MID outside the controller ledger.
+        occupied = set(map(int,used | incoming))
+        available = (n for n in range(1,65536) if n not in occupied)
+        for old in sorted(used & incoming):
+            new = next(available,None)
+            check(new is not None,'No remaining mission IDs')
+            remap['{MID '+old+'}'] = '{MID '+str(new)+'}'
+        tokens = '|'.join((QUOTED.pattern,HEX.pattern,MID.pattern))
+        rhs = Army(re.sub(tokens,lambda m: remap.get(m[0],m[0]),right))
         result = Army()
         result.rows = self.rows + rhs.rows
         result.parts = self.parts + rhs.parts
@@ -249,6 +276,7 @@ def join(host, guest, parent, followups=(None,None), *, rules=None, revision=Non
 
 def join_party(host, guests, parent, *, rules, revisions, grant, orders='',native=False, followups=None):
     """Combine confirmed guests in seat order, independent of connection order."""
+    resources=resource_keys(rules)
     saves=(host,*guests)
     count=commander_count(len(saves))
     check(len(revisions)==count-1,'Missing commander revision.')
@@ -263,33 +291,46 @@ def join_party(host, guests, parent, *, rules, revisions, grant, orders='',nativ
             check(not any(a.path.samefile(p) for p in paths),'Pick distinct commander saves.')
             paths.append(a.path)
         for key in SHARED:
-            check(host.info.get(key) == a.info.get(key), 'Campaigns differ in ' + key)
-        check(a.info['army'] != host.info['enemyArmy'], 'A commander cannot be the AI faction.')
+            check(same_setting(key,host.info.get(key),a.info.get(key)), 'Campaigns differ in ' + key)
+    # The game sees the host vs. the AI. Ally ownership follows commander
+    # seats and assigned squad IDs, independent of the army's nation.
+    check(host.info['army']!=host.info['enemyArmy'],'Choose different host and AI factions.')
     if rules is not None:
         validate_party(host,saves[1:],rules)
     plan=_deployment(saves,followups)
     players, deployed, originals = [], [], []
     for i, save in enumerate(saves):
+        for key in resources:
+            check(key in save.info and re.fullmatch(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)',save.info[key]),
+                  'Missing or invalid campaign balance for '+key.upper()+'. Check game and mod versions.')
         stages = [r[1] for r in save.army.rows]
         check(1 in stages, f'Commander {i+1} needs a squad in stage I.')
         check(followups[i] in (None,2,3,4,5), 'Invalid follow-up stage')
         active = {row[0]:row[0] for row in plan if row[i+1]}
+        for group in save.army.groups():
+            if len({stages[j] in active for j in group})>1:
+                name=next(save.army.rows[j][0] for j in group if stages[j] in active)
+                raise ValueError(f'Commander {i+1}: {name} is linked to units outside deployment. '
+                                 'In Build Army, move the linked group to reserve or one active stage.')
         originals.extend(i for s in stages if s in active)
         deployed.append(save.army.subset([active.get(s) for s in stages]))
         reserve = save.army.subset([None if s in active else s for s in stages])
-        players.append(dict(personal={k:save.info[k] for k in (*PERSONAL,*RESOURCES) if k in save.info},
+        players.append(dict(personal={k:save.info[k] for k in (*PERSONAL,*resources) if k in save.info},
                             reserve=reserve.text()))
     combined = deployed[0]
     for army in deployed[1:]:
         combined=combined.combine(army)
     from joint_orders import clear,register
+    from debrief import roster_stats
+    players[0]['roster_stats']=roster_stats(host.army)
     clear(combined)
     info = host.info.copy()
     # Each guest already paid out of their share. Deduct all guest grants once
     # from the transient copy, preserving the original slot for Undo.
     allocation=reserved(grant)
-    for key in RESOURCES:
+    for key in resources:
         if grant is not None:
+            check(key in allocation,'Resource allocation changed. Use the original campaign rules.')
             balance=Decimal(host.info[key])-allocation[key]
             check(balance>=0, f'Host spent the reserved {key.upper()} share. Restore the balance before preparing.')
             players[0]['personal'][key]=format(balance,'f')
@@ -306,7 +347,7 @@ def join_party(host, guests, parent, *, rules, revisions, grant, orders='',nativ
               in zip(combined.rows, originals, strict=True)]
     state = dict(format=4, name=label, players=players, roster=roster, plan=plan,
                  commanders=count,revisions=list(revisions),revision=revisions[0],
-                 battle_start={k:info[k] for k in RESOURCES},
+                 battle_start={k:info[k] for k in resources},
                  shared={k:info.get(k) for k in (*SHARED, 'seed', 'army')})
     def write(folder):
         if native:
@@ -320,7 +361,7 @@ def join_party(host, guests, parent, *, rules, revisions, grant, orders='',nativ
             check(re.fullmatch(r'JointCommand|mod_[0-9]+',key),'Invalid assignment mod.')
             original=info.get('mods','')
             if key.lower() not in [m.lower() for m in re.findall(r'"([^":]+):',original)]:
-                info['mods']=(original+'\r\n\t\t"'+key+':0"').strip()
+                info['mods']=('"'+key+':0"\r\n\t\t'+original).strip()
             state.update(orders=orders,battle_mods=info['mods'])
         path = host.write(folder, label, info, combined)
         (folder / 'commanders.json').write_text(json.dumps(state, indent=2), encoding='utf8')
@@ -338,17 +379,21 @@ def read_state(path, battle):
                       and 0<=row[3]<count for row in state['roster']),
               'Invalid commander assignments.')
     for k, v in state['shared'].items():
-        if k=='seed' and battle.info.get(k)==state.get('lobby_seed'):
+        if k=='seed':
             continue
         if k == 'mods':
-            def base_mods(raw):
-                return [m for m in re.findall(r'"([^"]+)"', raw or '')
-                        if m.lower().split(':')[0] != 'jointcommandcapacity']
-            check(base_mods(state.get('battle_mods',v)) == base_mods(battle.info.get(k)), 'Campaign mods changed')
+            check(mod_stack.identity(state.get('battle_mods',v),ignore_capacity=True) ==
+                  mod_stack.identity(battle.info.get(k),ignore_capacity=True), 'Campaign mods changed')
             continue
         expected = str(int(v)+1) if k == 'playedGames' else v
         check(battle.info.get(k) == expected, 'Wrong result or campaign: ' + k + ' must be ' + str(expected))
     check(battle.info['name'].strip('"').lower() == state['name'].lower(), 'Pick the matching Joint save after battle.')
+    original=state['shared']['seed']
+    if battle.info['seed'] not in (original,state.get('lobby_seed')):
+        from slots import result_copy
+        check(result_copy(battle,Path(path),state),
+              'Wrong result or campaign: seed must be ' + str(original))
+        state['lobby_seed']=battle.info['seed']
     controls=Path(path).with_name('control.json')
     if state.get('native') and controls.is_file():
         try:
@@ -384,6 +429,17 @@ def personal_stage(state, squad):
 
 def ownership(state, army, reserve=None):
     """Resolve survivors independently of return order. None requires review."""
+    return return_plan(state,army,reserve)[1]
+
+
+def return_plan(state, army, reserve=None):
+    """Use the same post-battle seating for ownership review and the final split."""
+    working=copy(army)
+    owners=_owners(state,working,reserve)
+    return working,owners
+
+
+def _owners(state, army, reserve):
     if state.get('native'):
         from debrief import native_owners
         return native_owners(state,army,reserve)
@@ -411,19 +467,20 @@ def split(battle, state_path, parent, reserve_owners):
     state = read_state(state_path, battle)
     check(all(s != 6 for _,s,_ in battle.army.rows), "Unexpected special call-in in battle result")
     reserve=set()
-    resolved=ownership(state,battle.army,reserve)
+    returning,resolved=return_plan(state,battle.army,reserve)
     count=len(state['players'])
     check(len(reserve_owners)==resolved.count(None),
           'Assign every unresolved squad.')
     owners=iter(reserve_owners)
     assigned=[next(owners) if owner is None else owner for owner in resolved]
     check(all(type(x) is int and 0<=x<count for x in assigned),'Assign every unresolved squad.')
-    check(all(len({assigned[i] for i in group})==1 for group in battle.army.groups()),
+    check(all(len({assigned[i] for i in group})==1 for group in returning.groups()),
           'Keep each vehicle and its linked crew together.')
     label = 'Round ' + str(battle.info['playedGames']) + ' ' + uuid.uuid4().hex[:8]
     baseline=state.get('battle_start',state['players'][0]['personal'])
     rewards={}
-    for k in RESOURCES:
+    for k in state.get('battle_start',RESOURCES):
+        check(k in battle.info,'The game did not return the '+k.upper()+' balance. Check campaign mods.')
         delta = Decimal(battle.info[k]) - Decimal(baseline[k])
         check(delta >= 0, f'{k.upper()} decreased. Use the post-battle save before spending or resupplying.')
         rewards[k] = reward_shares(delta,[Decimal(p['personal'][k]) for p in state['players']])
@@ -440,11 +497,11 @@ def split(battle, state_path, parent, reserve_owners):
                 info['mods'] = state['shared']['mods']
             info.pop('unlockedResearch', None)
             info.update(player['personal'])
-            for k in RESOURCES:
+            for k in rewards:
                 info[k] = format((Decimal(info[k]) + rewards[k][i]).normalize(), 'f')
             stages = [(0 if index in reserve else personal_stage(state,squad)) if owner==i else None
-                      for index,(squad,owner) in enumerate(zip(battle.army.rows,assigned))]
-            army = battle.army.subset(stages).combine(Army(player['reserve']))
+                      for index,(squad,owner) in enumerate(zip(returning.rows,assigned))]
+            army = returning.subset(stages).combine(Army(player['reserve']))
             from joint_orders import clear
             clear(army)
             paths.append(battle.write(folder, f'P{i+1} {label}', info, army))

@@ -2,6 +2,8 @@
 import math
 import time
 from soldier_pose import Pose,tracks
+from equipment import Equipment, expand
+from specifications import preset_blocks
 import posixpath
 import re
 from io import BytesIO
@@ -42,7 +44,7 @@ def geometry(data,pose=None,slot=0):
         headers,groups=groups,[]
         n,stride,fmt=unpack_from('<IHH',part,i+4)
         j=i+12+n*stride
-        if stride not in (48,56) or fmt!=7 or part[j:j+4]!=b'INDX' or not n:
+        if stride not in (32,40,48,56) or fmt!=7 or part[j:j+4]!=b'INDX' or not n:
             continue
         count=unpack_from('<I',part,j+4)[0]
         if not count or count%3 or j+8+count*2>len(part):
@@ -53,8 +55,11 @@ def geometry(data,pose=None,slot=0):
         raw=np.frombuffer(part,'<f4',n*stride//4,i+12).reshape(n,-1)
         vertices=np.empty((n,11),'f')
         vertices[:,:3]=raw[:,:3]
-        vertices[:,3:8]=raw[:,-9:-4]
+        # Legacy exports omit the final four tangent floats.
+        vertices[:,3:8]=raw[:,-9:-4] if stride>=48 else raw[:,-5:]
         if pose:
+            if stride==40:
+                raw=np.pad(raw,((0,0),(0,4)))
             vertices[:,8:]=pose.weights(data,part[:i],raw)
         else:
             vertices[:,8:]=(slot,0,1)
@@ -65,9 +70,18 @@ def geometry(data,pose=None,slot=0):
             selection=indices[3*first:3*(first+faces)]
             if not len(selection):
                 continue
-            material=re.search(rb'([\w# .()/-]+\.mtl)',header,re.I)
+            # Most exports prefix the name with a byte count. Printable
+            # lengths (e.g. 35 = '#') aren't part of the material path.
+            for offset in (16,20):  # optional four-byte vertex color
+                if offset<len(header) and offset+1+header[offset]<=len(header):
+                    filename=header[offset+1:offset+1+header[offset]]
+                    if filename.lower().endswith(b'.mtl'):
+                        break
+            else:
+                material=re.search(rb'([\w# .()/-]+\.mtl)',header,re.I)
+                filename=material[1] if material else b''
             # All material groups share the vertex stream and its GPU buffer.
-            yield vertices,selection,material[1].decode('latin1').strip().lower() if material else ''
+            yield vertices,selection,filename.decode('latin1').strip().lower().replace('\\','/')
 
 
 def diffuse_image(raw,limit=1024):
@@ -88,6 +102,58 @@ def diffuse_image(raw,limit=1024):
     with Image.open(BytesIO(raw)) as image:
         image.thumbnail((limit,limit))
         return image.convert('RGBA')
+
+
+def inline_model(files,text):
+    """Compile a skin declared in a .def, keeping the bind bones and visible variants."""
+    definitions={}
+    seen=set()
+    def include(match):
+        key=match[1].lower().replace('\\','/').lstrip('/')
+        if key in seen or key not in files.files or len(seen)>=16:
+            return ''
+        seen.add(key)
+        return resolve(files.read(key).decode('latin1'))
+    def resolve(source):
+        source=re.sub(r'("(?:[^"\\]|\\.)*")|;[^\r\n]*',lambda m:m[1] or '',source)
+        source=re.sub(r'\(include\s+"([^"]+)"\s*\)',include,source,flags=re.I)
+        pieces=[]
+        end=0
+        for name,body,start,stop in preset_blocks(source):
+            definitions[name]=body
+            pieces.append(source[end:start])
+            end=stop
+        return ''.join(pieces)+source[end:]
+    text=expand(resolve(text),definitions)
+    # Visibility can follow a complete LODView, e.g. the other five head choices.
+    stack=[[]]
+    for token in re.findall(r'\{[^{}]*|\}',text):
+        if token!='}':
+            stack.append([token])
+        elif len(stack)>1:
+            parts=stack.pop()
+            if re.match(r'\{visibility\s+0\s*$',parts[0],re.I):
+                stack[-1].append(None)
+            elif None not in parts:
+                stack[-1].append(''.join(parts)+'}')
+    return ''.join(filter(None,stack[0]))
+
+
+def entity_path(folder,ref):
+    return posixpath.normpath(posixpath.join(folder,ref)).lstrip('/').removeprefix('entity/')
+
+
+def animated_attachments(text,clip):
+    """Some skins omit attachment nodes whose local transforms come from the clip."""
+    for name,parent in (('right_hand','hand2r'),('gun_back','ik_updown')):
+        if name not in clip or '"'+name+'"' in text:
+            continue
+        match=re.search(r'\{bone\s+(?:\w+\s+)?"'+parent+'"',text,re.I)
+        if match:
+            # The placeholder has no geometry. Pose takes its entire local
+            # transform from the animation under the standard GOH parent.
+            text=text[:match.end()]+'{bone "'+name+'"}'+text[match.end():]
+    return text
 
 
 def components(text):
@@ -112,7 +178,7 @@ def components(text):
             frames[-1]=matrix@frames[-1]
         if tag=='volumeview':
             path=rest.strip('" ').lower().replace('\\','/')
-            if path.endswith('.ply') and not re.search(r'lod\d|_shadow|_null\.',path):
+            if path.endswith('.ply') and not re.search(r'lod\d|_lod(?:_\d+)?\.|_shadow|_null\.',path):
                 yield path,frames[-1]
         frames.append(frames[-1])
 
@@ -166,10 +232,13 @@ class Viewer:
         self.program=self.ctx.program(vertex_shader=VERTEX,fragment_shader=FRAGMENT)
         self.root=files.layers[0]
         self.files=files
+        self.equipment=Equipment(files,{})
         self.overrides={}
         for key,entry in files.files.items():
             if entry[0] and files.preview_asset(key):
-                canonical=key.removeprefix('entity/').removeprefix('texture/common/')
+                canonical=key.removeprefix('entity/').removeprefix('texture/')
+                if canonical.startswith('_'):
+                    canonical='common/'+canonical
                 if canonical not in self.overrides or entry[0]>=files.files[self.overrides[canonical]][0]:
                     self.overrides[canonical]=key
         self.archives={}
@@ -181,6 +250,9 @@ class Viewer:
         self.diffuse={}
         self.poses={}
         self.models={}
+        self.definitions={}
+        self.resolved={}
+        self.inline={}
         self.clips={}
         self.identity=np.tile(np.eye(4,dtype='f'),(64,1,1))
 
@@ -195,34 +267,48 @@ class Viewer:
         return self.archives[name]
 
     def read(self,pack,path):
-        if path in self.overrides:
-            return self.files.read(self.overrides[path])
+        key='common/'+path if pack.startswith('texture/common/') else path
+        if key in self.overrides:
+            return self.files.read(self.overrides[key])
         archive=self.pack(pack)
         return archive.read(self.aliases[pack].get(path,path))
 
     def texture(self,pack,folder,path,material):
-        key=folder,material
+        key=folder,posixpath.dirname(path),material
         if key in self.textures:
             return self.textures[key]
         img=None
         alpha=False
-        for parent in (folder,posixpath.dirname(path)):
+        for parent in dict.fromkeys((folder,posixpath.dirname(path))):
             try:
-                data=self.read(pack,parent+'/'+material)
-                match=re.search(rb'\{diffuse\s+"\$/([^"]+)"',data,re.I)
+                mtl=entity_path(parent,material)
+                data=self.read(pack,mtl)
+                match=re.search(rb'\{diffuse\s+"([^"]+)"',re.sub(rb';[^\r\n]*',b'',data),re.I)
                 if not match:
                     continue
-                name=match[1].decode('latin1').lower()
-                group=name.split('/')[0]
-                if group not in ('_hum','_vehicle','_weapon','_military','common'):
-                    continue
+                spec=match[1].decode('latin1').lower().replace('\\','/')
+                if spec.startswith(('$/','/texture/common/')):
+                    name=posixpath.normpath(spec.removeprefix('$/').removeprefix('/texture/common/'))
+                    group=name.split('/')[0]
+                    # Groups like vehicle/enumerator share common.pak. Only
+                    # known base packs can supply a filesystem path here.
+                    source='texture/common/'+(group if group in ('_hum','_vehicle','_weapon','_military') else 'common')
+                    prefix='common/'
+                else:
+                    name=entity_path(posixpath.dirname(mtl),spec)
+                    source=pack
+                    prefix=''
+                options=[name] if name.endswith(('.dds','.tga')) else [name+'.dds',name+'.tga']
+                name=next((p for p in options if prefix+p in self.overrides),options[0])
                 # Some vehicle materials use the same DDS both with and
                 # without cutouts. Share the upload and vary the draw state.
-                alpha=b'blend test' in data
-                if name in self.diffuse:
-                    self.textures[key]=(self.diffuse[name],alpha)
+                alpha=b'blend test' in data.lower()
+                if prefix+name in self.diffuse:
+                    self.textures[key]=(self.diffuse[prefix+name],alpha)
                     return self.textures[key]
-                img=diffuse_image(self.read('texture/common/'+group,name+'.dds'))
+                raw=self.read(source,name)
+                img=diffuse_image(raw)
+                name=prefix+name
                 break
             except (KeyError,OSError,ValueError):
                 img=None
@@ -268,7 +354,8 @@ class Viewer:
                 else:
                     self.clips[clip]=read_clip(clip)
             if (model,clip) not in self.poses:
-                self.poses[model,clip]=Pose(self.read(pack,model).decode('latin1'),self.clips[clip])
+                animation=self.clips[clip]
+                self.poses[model,clip]=Pose(animated_attachments(self.model_text(pack,model),animation),animation)
             pose=self.poses[model,clip]
         meshes,bounds=self.meshes(pack,name,pose)
         anchors={}
@@ -277,7 +364,13 @@ class Viewer:
                 if not item:
                     continue
                 try:
-                    extra,box=self.meshes('entity/inventory',item,None,slot)
+                    entity=self.equipment.entity(item)
+                    try:
+                        extra,box=self.meshes('entity/inventory',entity,None,slot)
+                    except KeyError:
+                        if entity==item:
+                            raise
+                        extra,box=self.meshes('entity/inventory',item,None,slot)
                     if box:
                         anchors[1 if slot==62 else 2]=(slot,np.append((np.min(box,0)+np.max(box,0))*.5,np.float32(1)))
                     meshes.extend(extra)
@@ -289,23 +382,62 @@ class Viewer:
         return meshes,(low+high)*.5,high-low,pose,anchors
 
     def model_path(self,pack,name):
+        name=name.lower().replace('\\','/').removesuffix('.mdl').removesuffix('.def')
+        if (pack,name) in self.resolved:
+            return self.resolved[pack,name]
         if pack not in self.models:
             archive=self.pack(pack)
-            paths=[e.filename.lower() for e in archive.infolist() if e.filename.lower().endswith('.mdl')]
+            paths=[e.filename.lower() for e in archive.infolist() if e.filename.lower().endswith(('.mdl','.def'))]
             prefix=pack.split('/')[1]+'/'
-            paths.extend(k for k in self.overrides if k.startswith(prefix) and k.endswith('.mdl'))
+            paths.extend(k for k in self.overrides if k.startswith(prefix) and k.endswith(('.mdl','.def')))
             paths.sort(key=lambda p:self.files.files[self.overrides[p]][0] if p in self.overrides else 0)
-            self.models[pack]={posixpath.basename(p)[:-4]:p for p in paths}
-        return self.models[pack][name]
+            self.models[pack]={posixpath.basename(p)[:-4]:p for p in paths if p.endswith('.mdl')}
+            self.definitions[pack]={posixpath.basename(p)[:-4]:p for p in paths if p.endswith('.def')}
+        base=posixpath.basename(name)
+        model=self.models[pack].get(base)
+        definition=self.definitions[pack].get(base)
+        if '/' in name:
+            path=name.lstrip('/').removeprefix('entity/')
+            prefix=pack.split('/')[1]+'/'
+            if not path.startswith(prefix):
+                path=prefix+path
+            if path+'.def' in self.overrides:
+                definition=path+'.def'
+            elif path+'.mdl' in self.overrides:
+                definition=None
+                model=path+'.mdl'
+        # Resolve from the entity's own folder. Several variants may ship a
+        # different model under the same filename (e.g. mosin_antitank/mosin).
+        if definition:
+            text=re.sub(rb';[^\r\n]*',b'',self.read(pack,definition))
+            match=re.search(rb'\{extension\s+"([^"]+\.mdl)"',text,re.I)
+            if match:
+                ref=match[1].decode('latin1').lower().replace('\\','/')
+                target=entity_path(posixpath.dirname(definition),ref)
+                if target in self.overrides or target in self.aliases[pack] or target in self.pack(pack).NameToInfo:
+                    model=target
+            elif re.search(rb'\{skeleton\b',text,re.I):
+                model=definition
+        if not model:
+            raise KeyError(name)
+        self.resolved[pack,name]=model
+        return model
+
+    def model_text(self,pack,model):
+        if not model.endswith('.def'):
+            return self.read(pack,model).decode('latin1')
+        if model not in self.inline:
+            self.inline[model]=inline_model(self.files,self.read(pack,model).decode('latin1'))
+        return self.inline[model]
 
     def meshes(self,pack,name,pose,slot=0):
         model=self.model_path(pack,name)
         folder=posixpath.dirname(model)
-        text=self.read(pack,model).decode('latin1')
+        text=self.model_text(pack,model)
         meshes=[]
         bounds=[]
         for file,matrix in components(text):
-            path=posixpath.normpath(folder+'/'+file)
+            path=entity_path(folder,file)
             try:
                 data=self.read(pack,path)
             except KeyError:
@@ -315,9 +447,12 @@ class Viewer:
                 if verts is not previous:
                     previous=verts
                     self.transform(verts,matrix,pose,slot)
-                    bounds.extend((verts[:,:3].min(0),verts[:,:3].max(0)))
                     vb=self.ctx.buffer(verts)
                     self.resources.append(vb)
+                # Unreferenced padding vertices in older exports can contain
+                # arbitrary floats. Only visible triangles frame the camera.
+                points=verts[indices,:3]
+                bounds.extend((points.min(0),points.max(0)))
                 texture=self.texture(pack,folder,path,material)
                 ib=self.ctx.buffer(indices)
                 vao=self.ctx.vertex_array(self.program,[(vb,'3f 3f 2f 3f','pos','normal','uv','skin')],ib,index_element_size=2)
@@ -327,18 +462,17 @@ class Viewer:
 
     @staticmethod
     def transform(verts,matrix,pose,slot):
+        # Skin vertices are local to their MDL node too. Some legacy skins
+        # have the origin near the head, not at ground level.
+        verts[:,:3]=verts[:,:3]@matrix[:3,:3]+matrix[3,:3]
+        verts[:,3:6]=verts[:,3:6]@matrix[:3,:3]
         if not pose:
-            verts[:,:3]=verts[:,:3]@matrix[:3,:3]+matrix[3,:3]
-            verts[:,3:6]=verts[:,3:6]@matrix[:3,:3]
             if slot in (61,63):
                 verts[:,1]*=-1
                 verts[:,4]*=-1
                 if slot==63:
                     verts[:,1]-=1.3
                     verts[:,2]-=.32
-        else:
-            verts[:,1]*=-1
-            verts[:,4]*=-1
         if slot==61:
             verts[:,1:3]*=-1
             verts[:,1]+=2.4
@@ -413,6 +547,13 @@ class Viewer:
                 factor=zoom*min(h*.94/35.2,w*view[1]/37.8)
             else:
                 factor=zoom*min(w/count*.92/radius,h*.91/max(extent[2]+radius*.08,.1))
+                if self.overrides and self.model_path('entity/-vehicle',subject[1]) in self.overrides:
+                    # Fit the nearest corners of tall trucks at the initial
+                    # camera pitch. Keep scale fixed as the player orbits.
+                    initial=basis(yaw-angle,pitch-tilt)
+                    for axis,limit in ((initial[0],.94/count),(initial[1],.94*h/w)):
+                        span=max(np.abs(axis*sign+initial[2]*limit/2)@extent for sign in (-1,1))
+                        factor=min(factor,zoom*w*limit/max(span,.1))
             self.program['camera'].write(camera.T.copy().tobytes())
             self.program['center'].value=tuple(center)
             self.program['origin'].value=(2*origin[0],2*origin[1],origin[2])

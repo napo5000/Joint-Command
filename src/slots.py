@@ -2,7 +2,7 @@
 import os,hashlib,tempfile,shutil,json
 from decimal import Decimal
 import re
-from conquest import Save,check,RESOURCES
+from conquest import Save,blocks,check,read_state,refs
 
 
 def fingerprint(path):
@@ -216,25 +216,93 @@ def complete_return(battle,state,paths,guard=None):
                    guest_digest=guest.digest,results=results)
 
 
+def _map_layout(save,*,finished=False):
+    """Compare strategic locations, ignoring GEM formatting and rolled fields."""
+    dynamic={'reward','risk'}
+    if finished:
+        dynamic.add('ownerTeam')
+    points=[]
+    for point in blocks('{mapPoints '+save.info['mapPoints']+'}', 'mapPoints'):
+        fields={}
+        for field in blocks(point,''):
+            key,*value=re.findall(r'"(?:[^"\\]|\\.)*"|[{}]|[^\s{}"]+',field[1:-1])
+            check(key not in fields,'Duplicate campaign map field.')
+            if key not in dynamic:
+                fields[key]=tuple(value)
+        check(fields.get('name'),'Missing campaign location.')
+        points.append(fields)
+    check(points,'Missing campaign map.')
+    return points
+
+
+def result_copy(current,state,meta):
+    """Prove a missed lobby rewrite from this round's surviving entity tags.
+
+    read_state checks the next day, campaign name and shared settings first.
+    GOH can reassign entity IDs and remove entire squads during the battle.
+    """
+    from joint_orders import MARK,all_markers
+    seed=current.info['seed']
+    if (meta.get('format')!=4 or not meta.get('native') or 'lobby_seed' in meta
+            or not _matches(current,meta) or not re.fullmatch(r'[0-9]{1,10}',seed)
+            or int(seed)>0xffffffff or not state.with_name('active').is_file()
+            or any(state.with_name(name).exists() for name in ('cancelled','returned.txt'))):
+        return False
+    export=state.with_name(state.parent.name.lower()+'.sav')
+    if not export.is_file():
+        return False
+    markers=all_markers(meta['roster'],meta['native'])
+    expected={markers[unit]:name for name,_,ids,_ in meta['roster'] for unit in refs(ids)}
+    survivors={unit:name for name,_,ids in current.army.rows for unit in refs(ids)}
+    seen=set()
+    for part in current.army.parts:
+        if not part.startswith('{Tags '):
+            continue
+        tags=MARK.findall(part)
+        if not tags:
+            continue
+        units=refs(part)
+        if len(tags)!=1 or len(units)!=1:
+            return False
+        unit=units.pop()
+        if unit in seen or unit not in survivors or expected.pop(tags[0],None)!=survivors[unit]:
+            return False
+        seen.add(unit)
+    return bool(seen) and _map_layout(Save(export),finished=True)==_map_layout(current,finished=True)
+
+
+def confirm_result(current,state,*,source=None):
+    """Pin a proven lobby seed even if GOH saved the battle before our first poll."""
+    raw=state.read_bytes()
+    verified=read_state(state,current)
+    meta=json.loads(raw)
+    if 'lobby_seed' in verified and 'lobby_seed' not in meta:
+        source=source or current
+        check(fingerprint(source.path)==current.digest and raw==state.read_bytes()
+              and state.with_name('active').is_file() and not state.with_name('returned.txt').exists(),
+              'Campaign changed while verifying the battle.')
+        meta['lobby_seed']=verified['lobby_seed']
+        atomic_json(state,meta)
+
+
 def lobby_copy(current,state,meta):
     """GOH reserializes the combined army and rolls the seed on lobby creation."""
+    from conquest import same_setting
     if (meta.get('format')!=4 or not _matches(current,meta) or not current.info['seed'].isdigit()
             or current.digest==state.with_name('active').read_text()
             or current.info['name'].strip('"').casefold()!=meta['name'].casefold()
-            or any(current.info.get(k)!=(meta.get('battle_mods',v) if k=='mods' else v)
+            or any(not same_setting(k,current.info.get(k),meta.get('battle_mods',v) if k=='mods' else v)
                    for k,v in meta['shared'].items() if k!='seed')
-            or any(Decimal(current.info[k])!=Decimal(meta['battle_start'][k]) for k in RESOURCES)
+            or any(k not in current.info or Decimal(current.info[k])!=Decimal(v) for k,v in meta['battle_start'].items())
             or [list(row) for row in current.army.rows]!=[row[:3] for row in meta['roster']]):
         return False
     export=state.with_name(state.parent.name.lower()+'.sav')
     if not export.is_file():
         return False
     prepared=Save(export)
-    def map_layout(save):
-        return re.sub(r'\{reward\s+[^{}]+\}','',save.info['mapPoints'])
     def entities(save):
         return sorted(re.findall(r'\{(Human|Entity) "([^"]+)" (0x[\da-fA-F]+)',save.army.text()))
-    return (prepared.files==current.files and map_layout(prepared)==map_layout(current)
+    return (prepared.files==current.files and _map_layout(prepared)==_map_layout(current)
             and entities(prepared)==entities(current))
 
 
@@ -253,7 +321,8 @@ def verify_prepared(current,state):
 def active(local,out):
     reconcile(local,out)
     for state in out.glob('Joint */commanders.json'):
-        if state.with_name('returned.txt').exists() or not state.with_name('active').exists():
+        if (state.with_name('returned.txt').exists() or state.with_name('cancelled').exists()
+                or not state.with_name('active').exists()):
             continue
         meta=json.loads(state.read_text(encoding='utf8'))
         if _matches(local,meta):
@@ -262,6 +331,13 @@ def active(local,out):
             # A restarted or disconnected host may see the lobby only once.
             # Record the validated map seed before the game overwrites it with a result.
             if local.digest!=state.with_name('active').read_text() and verify_prepared(local,state):
+                return state
+            if (int(local.info['playedGames'])==int(meta['shared']['playedGames'])+1
+                    and fingerprint(local.path)==local.digest):
+                try:
+                    confirm_result(local,state)
+                except ValueError:
+                    continue
                 return state
 
 

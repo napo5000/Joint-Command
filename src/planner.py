@@ -2,6 +2,7 @@
 from decimal import Decimal
 from collections import OrderedDict
 from reinforcements import Reinforcements
+from unit_art import breed_portrait
 from threading import Thread
 import re
 import time
@@ -11,14 +12,20 @@ from PIL import Image, ImageTk, ImageEnhance
 from game_backdrop import soften
 from menu_motion import DURATION
 from army_builder import Builder, label, amount
-from capacity import display_points
+from campaign_labels import faction_names,mounted_flag
+from planner_theme import PlannerTheme
+from army_view import ArmyView, GRID, corners, contains, inset
+from campaign_layout import resource
+from menu_material import artwork
+from goh_controls import button
+from app_version import APP_TITLE
+from capacity import display_cp, display_points
 from conquest import HEX, DEAD
-from specifications import SoldierStats, WEAPONS
+from specifications import SoldierStats, breed_source, WEAPONS, inventory_items, loaded
 import math
 from goh_ui import ui_sound,Skin, Surface, DC, WHITE, GOLD, GRAY, EDGE, RED, ACTION, CARD, BODY
 
 STAGES=['Reserve','I','II','III','IV','V','★']
-PANELS={'store':(50,1453,7),'army':(1520,1453,7),'stage':(2990,800,4)}
 VIEWS={('single_officer(ger)',None):'Army_Preparation (3)',
        ('single_officer(ger)',0):'Army_Preparation (3)',
        ('squad_sicherung_con(ger)',None):'Army_Preparation (1)',
@@ -39,36 +46,38 @@ def warm_builder(root):
 
 
 def unit_members(files,unit,ids,parts,member):
-    lines=list(unit['crew'])
+    lines=[(True,name) for name in unit['crew']]
     for pos,vehicle in unit['vehicles']:
-        lines.insert(pos,vehicle)
-    for i,name in enumerate(lines):
-        breed='set/breed/'+name+'.set'
-        data=files.read(breed).decode('latin1') if breed in files.files else ''
+        lines.insert(pos,(False,vehicle))
+    for i,(human,name) in enumerate(lines):
+        breed='set/breed/'+name.lower().replace('\\','/')+'.set'
+        data=files.read(breed).decode('latin1') if human and breed in files.files else ''
+        data=re.sub(r';[^\r\n]*','',data)
+        if data:
+            data=breed_source(data,breed)
         def field(tag,default):
-            match=re.search(r'\{'+tag+r'\s+"([^"]+)"',data)
-            return match[1] if match else default
-        role=field('icon','car' if not name.startswith('mp/') else 'rifle')
+            match=re.search(r'\{'+tag+r'\s+(?:"([^"]+)"|([^\s{}]+))',data,re.I)
+            return (match[1] or match[2]).lower() if match else default
+        role=field('icon','rifle' if human else 'car')
         dead=i<len(ids) and ids[i]==DEAD
         subject=None
-        if not dead and (not unit['vehicle'] or member==i or member is None and not name.startswith('mp/')):
-            hat=re.search(r'\{head\s+"?([\w.-]+)',data)
+        if not dead and (not unit['vehicle'] or member==i or member is None and not human):
             inventory=data
             if i<len(ids):
                 inventory=next((part for part in parts if part.startswith('{Inventory '+ids[i]+' ')),data)
-            gear=re.findall(r'\{item "([^"]+)"([^}]*)\}',inventory)
-            weapon=next((item.lower() for item,attrs in gear if 'filled' in attrs),'')
+            gear=inventory_items(inventory)
+            weapon=next((item.lower() for item,attrs in gear if loaded(attrs)),'')
             if not weapon and inventory!=data:
-                defaults=re.findall(r'\{item "([^"]+)" filled',data)
+                defaults={item for item,attrs in inventory_items(data) if loaded(attrs)}
                 weapon=next((item.lower() for item,_ in gear if item in defaults),'')
             hands=re.search(r'\{in_hands\s+(\d+)',inventory)
             stowed=bool(hands and int(hands[1])<len(gear) and gear[int(hands[1])][0]=='binocular')
             clip=('idle/empty/idle_empty_02' if stowed or not weapon else
                   'stand_fire_rifle' if role in ('rifle','autorifle','rifleman') else
                   'stand_fire_gun' if role in ('smg','smg2','smgunner') else 'stand_idle_gun_01')
-            subject=((True,field('skin','').lower(),hat[1].lower() if hat else '',weapon,clip,stowed)
-                            if name.startswith('mp/') else (False,name.lower()))
-        yield i,name,role,field('portrait','default'),data,dead,subject
+            subject=((True,field('skin',''),field('head',''),weapon,clip,stowed)
+                            if human else (False,name.lower()))
+        yield i,name,role,breed_portrait(data) or 'default',data,dead,subject
 
 
 def focus_item(subjects,slot,part):
@@ -93,6 +102,8 @@ class Planner(tk.Toplevel):
         self.model=Builder(local,rules,testing)
         self.names={key.lower():value for key,value in files.names().items()}
         self.skin=prepared or Skin(files)
+        self.theme=PlannerTheme(self.skin)
+        self.view=ArmyView(files,self.skin)
         self.soldier_stats=SoldierStats(files)
         self.equipment=None
         self.spec_rows=[]
@@ -118,7 +129,7 @@ class Planner(tk.Toplevel):
         self.rules_id=owner.rules_id
         super().__init__(owner,bg='black')
         self.withdraw()
-        self.title('Joint Command   ·   Build Army')
+        self.title(f'{APP_TITLE}   ·   Build Army')
         from goh_window import army_geometry
         width,height,x,y=army_geometry(owner)
         self.initial_size=width,height
@@ -133,12 +144,12 @@ class Planner(tk.Toplevel):
         self.images=OrderedDict()
         self.base=None
         self.stage=1
-        self.support=False
+        self.support=not self.view.regular and self.view.support
         self.selected=(None,None)
         self.member=None
         self.focus_part=self.hover_id=0
         self.query=''
-        self.offset=dict.fromkeys([*PANELS,'members','tree','horizontal'],0)
+        self.offset=dict.fromkeys(['store','army','stage','members','tree','horizontal'],0)
         self.pending=None
         self.drag=None
         self.notice=''
@@ -204,7 +215,7 @@ class Planner(tk.Toplevel):
         self.nodes.clear()
         self.patches.clear()
         self.images.clear()
-        self.base=self.a=self.frame=self.interim=self.rotation=self.loading_tile=None
+        self.base=self.a=self.frame=self.interim=self.rotation=None
         self.model_image=self.picks=self.drag_photo=self.viewer=None
 
     def resize(self,event):
@@ -272,8 +283,9 @@ class Planner(tk.Toplevel):
         self.area.delete('resize')
         self.area.create_image(w//2,h//2,image=self.interim,tags='resize')
         if self.tree_canvas:
-            self.tree_canvas.place_configure(x=(w-size[0])//2+round(305*scale),y=(h-size[1])//2+round(179*scale),
-                width=round(3195*scale),height=round(1858*scale))
+            x,y,tw,th=self.tree_view.viewport
+            self.tree_canvas.place_configure(x=(w-size[0])//2+round(x*scale),y=(h-size[1])//2+round(y*scale),
+                width=round(tw*scale),height=round(th*scale))
 
     def safe(self,fn):
         self.notice=''
@@ -299,46 +311,61 @@ class Planner(tk.Toplevel):
             size=(min(a.img.width,1280),min(a.img.height,720))
             scene=scene.convert('RGB').resize(size,Image.Resampling.BILINEAR)
             a.picture(ImageEnhance.Brightness(soften(scene)).enhance(.43),0,0,3840,2160)
-        ref=self.skin.capture('Army_Preparation (2)')
-        if ref:
-            a.picture(ref.crop((0,1278,3840,2045)),0,1278,3840,767)
-            # Cover the captured cursor using the adjacent empty material.
-            a.picture(ref.crop((2375,1390,2415,1440)),2335,1390,40,50)
-            a.picture(ref.crop((0,263,3840,1217)),0,263,3840,954)
-            for x,w,_ in PANELS.values():
-                a.picture(ref.crop((1780,292,2300,339)),x+17,292,w-34,47)
-            a.picture(ref.crop((1525,347,2968,1209)),55,347,1443,862)
-            for x in (55,1525,2995):
-                width=788 if x==2995 else 1443
-                src=1525 if x==55 else x
-                a.picture(ref.crop((src,795,src+width,875)),x,697,width,80)
-            for x,w in ((50,1453),(1520,1453),(2990,800)):
-                a.picture(ref.crop((2880,380,2910,1209)),x+w-35,350,30,858)
-        # All dynamic text and controls are painted after the material layers.
-        b=a
-        for x,w in ((50,1453),(1520,1453),(2990,800)):
-            if not ref:
-                b.rect(x,267,w,947,'#181613',EDGE)
-            b.rect(x,267,w,947,None,EDGE)
-        if not ref:
-            for x,w in ((50,643),(710,2263),(2990,800)):
-                b.rect(x,1284,w,755,'#181613',EDGE)
-            b.text(3390,1330,'Specifications',21,WHITE,BODY,'c')
-        b.rect(46,22,3748,222,'#171615',EDGE)
+        v=self.view
+        boxes=v.boxes
+        for kind,rect in v.panels.items():
+            self.theme.panel(a,*rect,frame=v.frames.get(kind))
+        for kind in ('members','preview','specs'):
+            if kind in boxes:
+                self.theme.panel(a,*boxes[kind],header=kind!='preview',frame=v.frames.get(kind))
+        if 'specs' in boxes:
+            x,y,w,h=boxes['specs']
+            a.text(x+w/2,y+45,'Specifications',21,WHITE,BODY,'c',w)
+        if v.day:
+            self.theme.panel(a,*v.day,header=False,top=True)
         info=self.model.info
-        b.text(92,109,'OPERATION DAY: '+str(int(info.get('playedGames',0))+1),31,GOLD,ACTION)
-        b.text(92,165,info['army'].upper(),21)
-        b.rect(363,99,3180,68,'#631917',EDGE)
-        b.rect(363,99,577,68,'#435365',EDGE)
-        for x,k in ((437,'army'),(3470,'enemyArmy')):
-            side=info.get(k,'')
-            icon=self.skin.asset(DC+'icon_'+side+'.tga')
-            if icon:
-                b.picture(icon,x-30,104,60,58)
-            else:
-                b.text(x,133,side.upper(),23,WHITE,BODY,'c')
-        b.text(3655,134,'CLIENT',23,GRAY,BODY,'c')
-        self.base=b.img
+        names=faction_names(self.skin.files) if self.skin.files.mods else {}
+        victories=int(info.get('wonGames',0))
+        defeats=max(0,int(info.get('playedGames',0))-victories)
+        for key,text,size,color,face in (
+            ('battles_played','OPERATION DAY: '+str(int(info.get('playedGames',0))+1),31,GOLD,ACTION),
+            ('army_score',names.get(info['army'],info['army']).upper(),21,WHITE,BODY),
+            ('battles_won','Battles Won: '+str(victories),17,WHITE,BODY),
+            ('battles_lost','Battles Lost: '+str(defeats),17,WHITE,BODY)):
+            if key in boxes:
+                x,y,w,h=boxes[key]
+                a.text(x,y+h/2,text,*v.style(self.skin,key,size,color,face),'l',w,False)
+        if 'progress_bar' in boxes:
+            x,y,w,h=boxes['progress_bar']
+            owners=re.findall(r'\{ownerTeam\s+"?([ab])\b',info.get('mapPoints',''),re.I)
+            share=sum(owner.lower()=='a' for owner in owners)/len(owners) if owners else .5
+            for field,left,width,bg in (('army',x,w*share,'#435365'),('enemyArmy',x+w*share,w*(1-share),'#631917')):
+                if width:
+                    a.rect(left,y,width,h,bg,EDGE)
+                    a.picture(artwork(self.skin,DC+'progress_'+info.get(field,'')),left,y,width,h)
+        for key,field in (('own_flag','army'),('enemy_flag','enemyArmy'),
+                          ('veterans_background','army'),('stage_background','army')):
+            if key not in boxes:
+                continue
+            x,y,w,h=boxes[key]
+            side=info.get(field,'')
+            is_flag=key.endswith('flag')
+            stem=resource(v.elements.get(key)) or DC+('progress_flag_' if is_flag else key+'_')+side
+            icon=artwork(self.skin,stem)
+            if not icon and is_flag:
+                icon=artwork(self.skin,DC+'icon_'+side)
+            if not icon and is_flag and self.skin.files.mods:
+                icon=mounted_flag(self.skin,side)
+            if icon and icon.getbbox():
+                if is_flag:
+                    icon=icon.crop(icon.getbbox())
+                ratio=min(w/icon.width,h/icon.height,1.5)
+                iw,ih=icon.width*ratio,icon.height*ratio
+                a.picture(icon,x+(w-iw)/2,y+(h-ih)/2,iw,ih)
+            elif is_flag:
+                a.text(x+w/2,y+h/2,side.upper(),22,WHITE,BODY,'c',w)
+        v.decorations(a)
+        self.base=a.img
 
     def hit(self,x,y,w,h,name,fn,tip='',data=None):
         self.hits.append((x,y,w,h,name,fn,tip,data))
@@ -350,28 +377,50 @@ class Planner(tk.Toplevel):
         x,y=self.locate(e)
         return next((h for h in reversed(self.hits) if h[0]<=x<h[0]+h[2] and h[1]<=y<h[1]+h[3]),None)
 
-    def action(self,x,y,w,name,fn,active=True,caption=None):
-        a=self.a
-        if active:
-            a.rect(x,y,w,53,None,'#80603c')
-            self.hit(x,y,w,53,name,fn)
-        if isinstance(caption,tuple):
-            price,currency=caption
-            label=name.upper()+' ('+price
-            width=self.skin.face(label,ACTION,max(8,a.u(26)),GOLD,a.u(w-51)).width
-            left=x+(w-44-width/a.s)/2
-            a.text(left,y+26,label,26,GOLD,ACTION,'l',w-51)
-            self.icon(a,currency,left+width/a.s+4,y+26,25)
-            a.text(left+width/a.s+33,y+26,')',26,GOLD,ACTION)
-        else:
-            a.text(x+w/2,y+26,(caption or name).upper(),26,GOLD if active else '#898583',ACTION,'c',w-8)
+    def command(self,name,fn,active=True,caption=None):
+        key=self.view.actions[name]
+        if key in self.view.boxes:
+            x,y,w,h=self.view.boxes[key]
+            self.action(x,y,w,name,fn,active and self.view.active(key),caption,h,key)
 
-    def diamond(self,a,x,y):
-        a.pen.polygon([(a.u(x+i),a.u(y+j)) for i,j in ((-8,0),(0,8),(8,0),(0,-8))],fill='#948e84')
+    def action(self,x,y,w,name,fn,active=True,caption=None,height=53,key=None):
+        a=self.a
+        if w<=12 or height<=0:
+            return
+        node=self.view.elements.get(key) if key else None
+        cost=isinstance(caption,tuple) and w>75
+        size,color,font=button(a,node,(x,y,w,height),None if cost else caption or name,active,
+                               stem=self.theme.button,edge='#80603c',scale=1.06,
+                               labels=self.view.labels if key else None)
+        if active:
+            self.hit(x,y,w,height,name,fn)
+        mid=y+height/2
+        if cost:
+            price,currency,balance=caption
+            title=self.view.text(key,name).upper()+' ('
+            # Reserve the numeric price before fitting a localized button label.
+            available=w-53
+            def width(text,limit):
+                return self.skin.face(text,font,max(8,a.u(size)),color,a.u(limit),False).width/a.s
+            digits=width(price,available*.5)
+            prefix=width(title,available-digits)
+            left=x+(w-46-prefix-digits)/2
+            end=left+prefix+2+digits
+            a.text(left,mid,title,size,color,font,'l',prefix,ellipsis=False)
+            a.text(end,mid,price,size,RED if balance<0 else color,font,'r',digits,ellipsis=False)
+            self.icon(a,currency,end+4,mid,25)
+            a.text(end+33,mid,')',size,color,font)
 
     def icon(self,a,key,x,y,size=23):
+        art=self.theme.icons.get(key) or self.theme.icons.get(key.removeprefix('stage_'))
+        if art:
+            factor=size/max(art.size)
+            w,h=art.width*factor,art.height*factor
+            a.picture(art,x+(size-w)/2,y-h/2,w,h)
+            return
+        key=key.removeprefix('stage_')
         ref=self.skin.capture('Army_Preparation (2)')
-        if ref:
+        if ref and key in SPRITES:
             a.picture(ref.crop(SPRITES[key]),x,y-size/2,size,size)
         else:
             a.text(x,y,key.upper(),14)
@@ -384,21 +433,39 @@ class Planner(tk.Toplevel):
             return self.remaining<0
         return Decimal(self.model.tech[key]['rp'])>self.remaining
 
+    @staticmethod
+    def card_art(a,pic,title):
+        # Native cards already include their own full-height background.
+        if pic is None or pic.width<pic.height:
+            if pic is not None:
+                a.picture(pic,0,0,171,213)
+            return [title]
+        # Multiplayer artwork is a landscape button or square emblem.
+        factor=min(163/pic.width,105/pic.height)
+        w,h=round(pic.width*factor),round(pic.height*factor)
+        a.rect(1,1,169,211,'#302d28','#655846')
+        a.rect(3,171,165,39,'#211f1e')
+        a.picture(pic,(171-w)//2,111-h/2,w,h)
+        if len(title)>16 and ' ' in title:
+            split=min((i for i,c in enumerate(title) if c==' '),key=lambda i:abs(i-len(title)/2))
+            return [title[:split],title[split+1:]]
+        return [title]
+
     def card(self,key,locked,lit,kind,index):
         b=self.model
         spec=b.units.get(key,{})
         row=b.army.rows[index] if kind in ('army','stage') else None
-        over_budget=kind=='tech' and self.research_over_budget(key)
+        over_budget=(kind=='tech' and self.research_over_budget(key) or
+                     kind=='store' and not locked and b.recruitment_cost(key)[2]<0)
         cache=(key,locked,lit,kind,row,over_budget,key in self.known)
         if cache in self.images:
             self.images.move_to_end(cache)
             return self.images[cache]
-        art=spec.get('icon') or self.files.icon(key)
+        art=spec.get('icon') or self.files.icon(key,crew=spec.get('crew',()))
         path=art[0] if art else ''
         a=Surface(self.skin,self.scale,171,213,'#211f1e')
         pic=self.skin.asset(path) if path else None
-        if pic:
-            a.picture(pic,0,0,171,213)
+        lines=self.card_art(a,pic,self.title_for(key))
         if kind=='army' and row[1]:
             a.img=ImageEnhance.Brightness(a.img.convert('L').convert('RGB')).enhance(.55)
         if locked or kind=='tech' and not lit and key not in self.known:
@@ -408,7 +475,8 @@ class Planner(tk.Toplevel):
             a.picture(self.skin.asset('scene/portrait_squad/locked.png'),0,0,171,213)
         if lit:
             a.rect(1,1,168,210,None,'#e4be79',4)
-        a.text(85,19,self.title_for(key),17,WHITE,CARD,'c',149)
+        for line,text in enumerate(lines):
+            a.text(85,19+line*20,text,17,WHITE,CARD,'c',149)
         if not pic:
             a.text(85,103,label(key),16,GRAY,BODY,'c',155)
         if kind=='tech':
@@ -417,8 +485,10 @@ class Planner(tk.Toplevel):
                 a.text(133,190,rp,20,RED if over_budget else WHITE,CARD,'r')
                 self.icon(a,'rp',137,190)
         elif not locked:
-            a.text(14,190,str(spec.get('cp','?')),19)
-            self.icon(a,'cp',15+16*len(str(spec.get('cp','?'))),190,21)
+            cp=display_cp(spec.get('cp','?'))
+            width=min(47,14*len(cp))
+            a.text(10,190,cp,18,limit=width,ellipsis=False)
+            self.icon(a,'cp',11+width,190,19)
             if row:
                 ids=HEX.findall(row[2])
                 a.text(155,190,f'{len(ids)-ids.count(DEAD)}/{len(ids)}',17,WHITE,BODY,'r')
@@ -427,7 +497,7 @@ class Planner(tk.Toplevel):
                     a.text(28,159,STAGES[row[1]],16,WHITE,BODY,'c')
             else:
                 currency='sp' if 'sp' in spec else 'mp'
-                a.text(129,190,spec[currency],19,WHITE,BODY,'r')
+                a.text(132,190,spec[currency],18,RED if over_budget else WHITE,BODY,'r',98-width,ellipsis=False)
                 self.icon(a,currency,133,190)
         # Pillow stores RGB pixels in four bytes. Evict a single stale tile
         # instead of flushing all visible cards when a large mod fills it.
@@ -439,7 +509,7 @@ class Planner(tk.Toplevel):
 
     def bar(self,kind,x,y,length,maximum,horizontal=False):
         self.limits[kind]=maximum
-        if not maximum:
+        if not maximum or length<=45:
             return
         pos=(length-45)*self.offset[kind]/maximum
         a=self.a
@@ -448,26 +518,31 @@ class Planner(tk.Toplevel):
             a.rect(x+pos,y-6,45,18,'#997549',EDGE)
             self.hit(x,y-14,length,35,'scroll',None,data=(kind,x,length,True))
         else:
-            a.rect(x,y,5,length,'#534537')
-            a.rect(x-7,y+pos,20,45,'#967344',EDGE)
-            for n in range(4):
-                a.rect(x-6,y+pos+9+8*n,17,2,'#604727')
+            thumb=self.theme.art('skin/game/scrollbar/v_point_00')
+            if thumb:
+                a.rect(x,y,5,length,self.theme.fill)
+                a.picture(thumb,x-7,y+pos,20,45)
+            else:
+                a.rect(x,y,5,length,'#534537')
+                a.rect(x-7,y+pos,20,45,'#967344',EDGE)
+                for n in range(4):
+                    a.rect(x-6,y+pos+9+8*n,17,2,'#604727')
             self.hit(x-18,y,40,length,'scroll',None,data=(kind,y,length,False))
 
     def grid(self,kind,scrolling=False):
         b=self.model
-        x,w,cols=PANELS[kind]
+        x,top,w,height,cols=self.view.cards[kind]
         if kind=='store':
-            self.store.layout(self,x,w,cols,scrolling)
+            self.store.layout(self,x,w,cols,scrolling,top,height)
             return
         entries=[(i,k) for i,(k,s,_) in enumerate(b.army.rows) if kind=='army' or s==self.stage]
-        maximum=max(0,((len(entries)+cols-1)//cols)*237-860)
+        maximum=max(0,((len(entries)+cols-1)//cols)*237-height-11)
         off=self.offset[kind]=min(maximum,self.offset[kind])
-        self.bar(kind,x+w-20,367,826,maximum)
+        self.bar(kind,x+w-20,top+10,height-23,maximum)
         for j,(index,key) in enumerate(entries):
             cx=x+10+j%cols*195
-            cy=368+j//cols*237-off
-            start,end=max(cy,357),min(cy+213,1206)
+            cy=top+11+j//cols*237-off
+            start,end=max(cy,top),min(cy+213,top+height)
             if start>=end:
                 continue
             img=self.card(key,False,False,kind,index)
@@ -481,50 +556,99 @@ class Planner(tk.Toplevel):
             lines={'army':['Place units here to recruit them as','a reserve'],
                    'stage':['Place recruited units in this stage','to call them in during combat']}[kind]
             for i,line in enumerate(lines):
-                self.a.text(x+w/2,726+i*29,line,20,WHITE,BODY,'c',w-60)
+                self.a.text(x+w/2,top+height/2-25+i*29,line,20,WHITE,BODY,'c',w-60)
 
     def header(self):
         a,b=self.a,self.model
-        a.text(70,314,'Reinforcements',17,GRAY if self.support else WHITE,BODY,'l',226)
-        self.diamond(a,315,314)
-        a.text(350,314,'Support',17,WHITE if self.support else GRAY,BODY,'l',145)
-        self.hit(60,285,245,60,'Reinforcements',lambda:self.tab(False))
-        self.hit(335,285,175,60,'Support',lambda:self.tab(True))
-        a.text(1537,314,'Veterans')
-        for x in (1242,1372,2770):
-            self.diamond(a,x,313)
-        for x,key in ((1184,'mp'),(1314,'sp'),(1444,'rp'),(2712,'ap')):
-            a.text(x-7,313,display_points(b.info[key]),28,WHITE,ACTION,'r',130 if key in ('mp','ap') else 53)
-            self.icon(a,key,x,313,37)
-        for x,stage in ((2918,None),(3735,self.stage)):
-            cap=b.economy['total'] if stage is None else b.economy['special'] if stage==6 else b.economy['caps'][stage-1]
-            used=str(b.used(stage))
-            if any(k not in b.units and s!=6 and stage in (None,s) for k,s,_ in b.army.rows):
-                used+='+?'
-            a.text(x-7,313,used+'/'+display_points(cap),26,WHITE,ACTION,'r',124)
-            self.icon(a,'cp',x,313,37)
-        ref=self.skin.capture('Army_Preparation (2)')
-        for i in range(1,7):
-            x=3016+(i-1)*82
-            locked=1<i<6 and 'reinforcement_stage_'+str(i) not in self.known
-            if ref and (locked or i==6 and self.stage!=6):
-                a.picture(ref.crop((3097,298,3151,331) if locked else (3427,298,3481,331)),x,298,54,33)
+        v=self.view
+        if 'store' in v.cards:
+            x,y,w,h=v.header('store')
+            end=min((rect[0] for field,rect in v.counters.items() if field in ('mp','sp','rp')),default=x+w)
+            width=min(245,max(0,(end-x-30)/2))
+            for support,key,name in ((False,'tab_reinforcements','Reinforcements'),(True,'tab_airstrikes','Support')):
+                if support and not v.support:
+                    continue
+                if support and key not in v.boxes:
+                    key='tab_emplacements'
+                if key in v.elements and key not in v.boxes:
+                    continue
+                title=v.text(key,name)
+                a.text(x+12,y+h/2,title,19,WHITE if support==self.support else GRAY,BODY,'l',max(1,width-18))
+                if key not in v.disabled and 'reinforcements_tabs' not in v.disabled:
+                    self.hit(x,y,width,h,name,lambda value=support:self.tab(value))
+                x+=width
+        caps=b.economy['caps']
+        for key,(x,y,w,h) in v.counters.items():
+            if key in ('cp','stage_cp'):
+                stage=self.stage if key=='stage_cp' else None
+                cap=(b.economy['total'] if stage is None else b.economy['special'] if stage==6
+                     else caps[stage-1] if stage<=len(caps) else None)
+                used=display_cp(b.used(stage))
+                if any(k not in b.units and s!=6 and stage in (None,s) for k,s,_ in b.army.rows):
+                    used+='+?'
+                text=used+'/'+(display_points(cap) if cap is not None else '-')
+            elif key in b.info:
+                text=display_points(b.info[key])
             else:
-                a.rect(x,299,51,29,'#ac7a36' if self.stage==i else '#4e402f',GOLD if self.stage==i else EDGE)
-                a.text(x+25,313,('*' if i==6 else STAGES[i]) if not locked else '-',20,WHITE,BODY,'c')
-            self.hit(x-8,290,70,50,'Stage '+str(i),self.tree if locked else lambda s=i:self.target(s),
-                     'Research this stage first' if locked else 'Support' if i==6 else 'Stage '+STAGES[i])
-
+                continue
+            icon=v.counter_icons.get(key)
+            if icon in v.boxes:
+                ix,iy,iw,ih=v.boxes[icon]
+                if key=='stage_cp':
+                    ix-=20
+                    x-=20
+                image=artwork(self.skin,resource(icon)) if resource(icon) else None
+                if image:
+                    a.picture(image,ix,iy,iw,ih)
+                else:
+                    self.icon(a,key,ix,iy+ih/2,min(iw,ih))
+            elif key not in v.counter_icons and 'available_'+key not in v.elements:
+                self.icon(a,key,x+w+6,y+h/2,32)
+            style=v.style(self.skin,'available_'+key,26,WHITE,ACTION)
+            a.text(x+w,y+h/2,text,*style,'r',w,ellipsis=False)
+        if 'stage' not in v.cards:
+            return
+        x0,y,w,h=v.header('stage')
+        mid=y+h/2
+        stages=list(range(1,min(5,len(caps))+1))
+        if v.support and any('sp' in unit for unit in b.units.values()):
+            stages.append(6)
+        extent=v.counters.get('stage_cp',(x0+w,))[0]-x0-44
+        pitch=min(82,max(0,extent/max(1,len(stages))))
+        for n,i in enumerate(stages):
+            x=x0+14+n*pitch
+            locked=1<i<6 and 'reinforcement_stage_'+str(i) not in self.known
+            state='03' if locked else '02' if self.stage==i else '00'
+            stem=f'stage{i}' if i<6 else 'airstrike'
+            tab=artwork(self.skin,f'{self.theme.tabs}/{stem}_{state}')
+            width=min(64,pitch*.9)
+            if tab:
+                a.picture(tab,x,mid-17,width,34)
+            else:
+                a.rect(x,mid-15,width,30,'#ac7a36' if self.stage==i else '#4e402f',GOLD if self.stage==i else EDGE)
+                a.text(x+width/2,mid,('*' if i==6 else STAGES[i]) if not locked else '-',20,WHITE,BODY,'c')
+            if 'stage_container' not in v.disabled:
+                self.hit(x,mid-25,width,50,'Stage '+str(i),self.tree if locked else lambda s=i:self.target(s),
+                         'Research this stage first' if locked else 'Support' if i==6 else 'Stage '+STAGES[i])
 
     def describe(self,key,kind,index):
         a,b=self.a,self.model
         unit=b.units.get(key)
-        a.text(370,1330,self.title_for(key),20,WHITE,BODY,'c',590)
+        boxes=self.view.boxes
+        mx,my,mw,mh=boxes.get('members',(0,0,0,0))
+        px,py,pw,ph=self.view.preview
+        if mw and mh:
+            title=boxes.get('unit_title',(mx,my,mw,90))
+            x,y,w,h=title
+            a.text(x+w/2,y+h/2,self.title_for(key),*self.view.style(self.skin,'unit_title',20,WHITE,BODY),'c',w)
+            self.hit(*title,'Squad',lambda:self.choose_member(None))
         if not unit:
-            a.text(3030,1400,'Outside the current catalog')
-            if b.army.rows[index][1]!=6:
-                a.text(3030,1450,'Keep in reserve or release for no refund.')
-                a.text(3030,1500,'Unknown CP is excluded from the total.')
+            if 'specs' in boxes:
+                x,y,w,h=boxes['specs']
+                a.text(x+28,y+120,'Outside the current catalog',limit=w-40)
+                if b.army.rows[index][1]!=6:
+                    a.text(x+28,y+170,'Keep in reserve or release for no refund.',limit=w-40)
+                    a.text(x+28,y+220,'Unknown CP is excluded from the total.',limit=w-40)
             return
         count=len(unit['crew'])+len(unit['vehicles'])
         ids=HEX.findall(b.army.rows[index][2]) if kind!='store' else []
@@ -532,8 +656,10 @@ class Planner(tk.Toplevel):
         members=[]
         subjects=[]
         self.positions=[]
-        off=self.offset['members']=min(max(0,count-16),self.offset['members'])
-        self.bar('members',670,1375,632,max(0,count-16))
+        visible=max(0,(mh-100)//40) if mw>110 else 0
+        off=self.offset['members']=min(max(0,count-visible),self.offset['members'])
+        if visible:
+            self.bar('members',mx+mw-22,my+98,mh-120,max(0,count-visible))
         for i,name,role,portrait_name,data,dead,subject in unit_members(self.files,unit,ids,b.army.parts,self.member):
             if subject:
                 self.positions.append(i)
@@ -542,52 +668,59 @@ class Planner(tk.Toplevel):
             portrait=self.skin.asset('scene/portrait/'+portrait_name+'.tga') if data else None
             title=self.names.get(name.lower(),label(name.split('/')[-1]))
             members.append((title,portrait,data,dead))
-            if not off<=i<off+16:
+            if not off<=i<off+visible:
                 continue
-            y=1378+(i-off)*40
+            y=my+94+(i-off)*40
             if self.member==i:
-                a.rect(60,y,624,39,'#342e28')
-            a.picture(art,68,y,54,38)
-            a.text(132,y+19,title+('   Missing' if dead else ''),19,RED if dead else WHITE,BODY,'l',505)
-            self.hit(66,y,586,39,'Member '+str(i),lambda pos=i:self.choose_member(pos))
-        self.hit(64,1302,600,53,'Squad',lambda:self.choose_member(None))
+                a.rect(mx+8,y,mw-43,39,'#342e28')
+            a.picture(art,mx+16,y,54,38)
+            a.text(mx+80,y+19,title+('   Missing' if dead else ''),19,RED if dead else WHITE,BODY,'l',mw-110)
+            self.hit(mx+14,y,mw-55,39,'Member '+str(i),lambda pos=i:self.choose_member(pos))
         view=VIEWS.get((key,self.member))
-        if subjects and (self.member is None or self.member in self.positions) and self.preview(tuple(subjects)):
+        if pw>48 and ph>48 and subjects and (self.member is None or self.member in self.positions) and self.preview(tuple(subjects)):
             self.caption=members[self.member or 0][0].upper() if self.member is not None or len(members)==1 else ''
             if self.focus_part and (item:=focus_item(self.subjects,self.focus_slot,self.focus_part)):
                 self.caption=WEAPONS.get(item,self.names.get(item,item.replace('_',' '))).upper()
             if self.frame_key:
-                a.text(754,1955,self.caption,34,GOLD,ACTION,'l',1300)
+                a.text(px+40,py+ph-80,self.caption,34,GOLD,ACTION,'l',max(1,pw-80))
             self.preview_visible=True
-            self.hit(714,1289,2255,746,'preview',None,'Click to focus · Drag to orbit · Right-drag to pan · Wheel to zoom')
-        elif view and len(self.files.layers)==1 and DEAD not in ids and (picture:=self.skin.capture(view)):
-            a.picture(picture,714,1289,2255,746)
-        else:
+            self.hit(px,py,pw,ph,'preview',None,'Click to focus · Drag to orbit · Right-drag to pan · Wheel to zoom')
+        elif pw and ph and view and len(self.files.layers)==1 and DEAD not in ids and (picture:=self.skin.capture(view)):
+            a.picture(picture,px,py,pw,ph)
+        elif pw>48 and ph>48:
             art=unit.get('icon')
             default=self.skin.asset(art[0]) if art else None
             shown=members if self.member is None and not unit['vehicle'] else [members[self.member or 0]]
-            step=min(455,2150/max(1,len(shown)))
+            step=min(455,(pw-40)/max(1,len(shown)))
             for i,(title,portrait,_,dead) in enumerate(shown):
-                x=1840+step*(i-(len(shown)-1)/2)
+                x=px+pw/2+step*(i-(len(shown)-1)/2)
                 img=portrait or default
                 if img:
-                    w=min(step-10,475*img.width/img.height)
+                    w=max(1,min(step-10,ph*.66*img.width/img.height))
                     h=w*img.height/img.width
-                    a.picture(img,x-w/2,1640-h/2,w,h)
-                a.text(x,1930,title,18,RED if dead else GRAY,BODY,'c',step-10)
+                    a.picture(img,x-w/2,py+ph*.46-h/2,w,h)
+                a.text(x,py+ph*.87,title,18,RED if dead else GRAY,BODY,'c',max(1,step-10))
         if self.member is None and len(members)>1 and not unit['vehicle']:
             return
         pos=self.member or 0
         title,_,data,dead=members[pos]
         if data:
             inventory=data
-            if pos<len(ids):
+            saved=''
+            if pos<len(ids) and not dead:
                 inventory=next((part for part in b.army.parts if part.startswith('{Inventory '+ids[pos]+' ')),data)
-            stats=self.soldier_stats.rows(data,inventory,self.collapsed,dead)
+                saved=next((part for part in b.army.parts if part.startswith('{Human ')
+                            and HEX.search(part)[0]==ids[pos]),'')
+            stats=self.soldier_stats.rows(data,inventory,self.collapsed,dead,saved)
         else:
             cost='sp' if 'sp' in unit else 'mp'
-            stats=[('Unit',title,''),('Recruitment',unit[cost]+' '+cost.upper(),''),
-                   ('Command',str(unit['cp'])+' CP',''),('Crew',str(len(unit['crew'])),'')]
+            price=unit[cost]+' '+cost.upper() if unit[cost] is not None else 'Unavailable'
+            stats=[('Unit',title,''),('Recruitment',price,''),
+                   ('Command',display_cp(unit['cp'])+' CP',''),('Crew',str(len(unit['crew'])),'')]
+            for slot,vehicle_id in unit['vehicles']:
+                if slot==pos:
+                    stats.extend(self.soldier_stats.vehicle_rows(vehicle_id))
+                    break
         if self.focus_part and self.preview_visible and (item:=focus_item(self.subjects,self.focus_slot,self.focus_part)):
             if self.equipment is None:
                 from equipment import Equipment
@@ -599,30 +732,38 @@ class Planner(tk.Toplevel):
     def draw_specs(self):
         from equipment import GROUPS
         a=self.a
-        limit=max(0,len(self.spec_rows)-13)
+        if 'specs' not in self.view.boxes:
+            return
+        sx,sy,sw,sh=self.view.boxes['specs']
+        count=max(0,(sh-95)//50)
+        if sw<200 or not count:
+            return
+        limit=max(0,len(self.spec_rows)-count)
         start=self.offset['specs']=min(limit,self.offset.get('specs',0))
-        self.bar('specs',3760,1382,620,limit)
-        for y in range(1380,2026,7):
-            a.rect(3298,y,1,1,'#504437')
-        for i,(name,value,extra) in enumerate(self.spec_rows[start:start+13]):
-            y=1403+i*50
+        self.bar('specs',sx+sw-30,sy+98,sh-130,limit)
+        split=sx+round(sw*.39)
+        room=sx+sw-split-58
+        for y in range(sy+96,sy+sh-8,7):
+            a.rect(split,y,1,1,'#504437')
+        for i,(name,value,extra) in enumerate(self.spec_rows[start:start+count]):
+            y=sy+119+i*50
             if name=='Appearance':
-                a.rect(3005,y-20,742,40,'#242220')
+                a.rect(sx+15,y-20,sw-66,40,'#242220')
             group=name in ('Stats','Weapon Skills','Perks','Equipment')+GROUPS
             if group:
-                x=3015
+                x=sx+25
                 points=[(x-6,y-7),(x+6,y),(x-6,y+7)] if name in self.collapsed else [(x-7,y-5),(x+7,y-5),(x,y+6)]
                 a.pen.polygon([(a.u(px),a.u(py)) for px,py in points],fill='#958878')
-                self.hit(3002,y-23,742,46,'spec-group',lambda n=name:self.toggle_group(n))
-            a.text(3030 if group or name.startswith(' ') else 3008,y,name.strip(),17,'#bda788',BODY,'l',260)
+                self.hit(sx+12,y-23,sw-64,46,'spec-group',lambda n=name:self.toggle_group(n))
+            a.text(sx+(40 if group or name.startswith(' ') else 18),y,name.strip(),17,'#bda788',BODY,'l',split-sx-48)
             if isinstance(value,tuple):
-                step=470//len(value)
+                step=room//max(1,len(value))
                 for j,cell in enumerate(value):
-                    a.text(3305+step*j,y,cell,17,'#d3b993',BODY,'l',step-8)
+                    a.text(split+7+step*j,y,cell,17,'#d3b993',BODY,'l',max(1,step-8))
             else:
-                a.text(3305,y,value,17,'#d3b993',BODY,'l',136 if extra else 440)
-            a.text(3455,y,extra,17,'#c5ad8d',BODY,'l',270)
-            for x in range(3008,3740,7):
+                a.text(split+7,y,value,17,'#d3b993',BODY,'l',room//3 if extra else room)
+            a.text(split+14+room//3,y,extra,17,'#c5ad8d',BODY,'l',room*2//3-8)
+            for x in range(sx+18,sx+sw-60,7):
                 a.rect(x,y+24,1,1,'#43382d')
 
     def toggle_group(self,name):
@@ -662,16 +803,17 @@ class Planner(tk.Toplevel):
         if not self.viewer:
             from preview_worker import PreviewWorker
             self.viewer=PreviewWorker(self.files)
-        size=self.a.u(2255),self.a.u(746)
+        size=tuple(map(self.a.u,self.view.preview[2:]))
         if self.frame_key and self.frame_key[:2]==(subjects,size):
-            self.a.picture(self.model_image,714,1289,2255,746)
+            self.a.picture(self.model_image,*self.view.preview)
         else:
             self.frame_key=self.picks=self.model_image=None
-            self.a.text(1840,1650,'Loading preview...',21,GRAY,BODY,'c')
+            x,y,w,h=self.view.preview
+            self.a.text(x+w/2,y+h/2,'Loading preview...',21,GRAY,BODY,'c')
         return True
 
     def render_model(self):
-        size=(self.a.u(2255),self.a.u(746))
+        size=tuple(map(self.a.u,self.view.preview[2:]))
         key=(self.subjects,size,self.angle,self.tilt,self.zoom,self.pan,self.camera_view(),
              self.focus_part if not self.transition else 0,self.hover_id)
         frame=self.viewer.poll(key,self.frame_key)
@@ -698,7 +840,8 @@ class Planner(tk.Toplevel):
         if self.panning:
             from preview3d import basis
             right,up,_=basis(self.angle,self.tilt)
-            self.pan=tuple(self.pan+(-dx*right/self.a.u(2255)+dy*up/self.a.u(746))*.5/self.zoom)
+            width,height=self.view.preview[2:] if hasattr(self,'view') else (2255,746)
+            self.pan=tuple(self.pan+(-dx*right/self.a.u(width)+dy*up/self.a.u(height))*.5/self.zoom)
         else:
             rate=min(1.,1/self.zoom)/max(300,self.a.u(500))
             self.angle=(self.angle-dx*rate)%math.tau
@@ -721,12 +864,14 @@ class Planner(tk.Toplevel):
             return
         if img is None:
             return
-        x0,y0=self.a.u(714),self.a.u(1289)
+        x0,y0=map(self.a.u,self.view.preview[:2])
         region=self.base.crop((x0,y0,x0+img.width,y0+img.height))
         region.paste(img,(0,0),img)
         if self.caption:
-            caption=self.skin.face(self.caption,ACTION,max(8,self.a.u(34)),GOLD,self.a.u(1300))
-            region.paste(caption,(self.a.u(40),self.a.u(666)-caption.height//2),caption)
+            x,y,w,h=self.view.boxes.get('entry_title',inset(self.view.preview,40,40))
+            size,color,font=self.view.style(self.skin,'entry_title',34,GOLD,ACTION)
+            caption=self.skin.face(self.caption,font,max(8,self.a.u(size)),color,self.a.u(w))
+            region.paste(caption,(self.a.u(x)-x0,self.a.u(y+h/2)-y0-caption.height//2),caption)
         self.rotation=ImageTk.PhotoImage(region,master=self)
         if self.area.find_withtag('spin'):
             self.area.itemconfigure('spin',image=self.rotation)
@@ -757,31 +902,38 @@ class Planner(tk.Toplevel):
                 refund=amount(b.refund(index))
             except ValueError:
                 pass
-        self.action(46,1220,194,'Research tree',self.tree)
-        self.action(1235,1220,265,'Recruit',self.recruit,buy,
-                    (unit[currency],currency) if buy else None)
-        self.action(1520,1220,197,'Resupply all',lambda:self.resupply(True),bool(b.army.rows))
+        self.command('Research tree',self.tree)
+        self.command('Recruit',self.recruit,buy,b.recruitment_cost(key) if buy else None)
+        self.command('Resupply all',lambda:self.resupply(True),bool(b.army.rows))
         if not self.testing:
             from squad_share import shareable
-            share_label='Share unit' if owned and (not unit or unit.get('vehicles')) else 'Share squad'
-            self.action(2040,1220,285,'Retry share' if b.sharing else share_label,
+            self.command('Retry share' if b.sharing else 'Share unit',
                         lambda:self.owner.share_squad(self,index),b.sharing or (owned and shareable(b,index)))
-        self.action(2520,1220,155,'Resupply',lambda:self.resupply(False),owned)
+        if owned and (unit.get('vehicles') or any(
+                b.units.get(b.army.rows[i][0],{}).get('vehicles') for i in b.army.group(index))):
+            self.command('Repair',self.repair)
+        self.command('Resupply',lambda:self.resupply(False),owned)
         if owned and b.releasable(index):
-            self.action(2690,1220,279,'Release',self.release)
+            self.command('Release',self.release)
         else:
-            self.action(2690,1220,279,'Dismiss',self.dismiss,refund is not None,
-                        (refund,currency) if refund else None)
+            self.command('Dismiss',self.dismiss,refund is not None,
+                        (refund,currency,0) if refund else None)
         if owned and unit and DEAD in HEX.findall(b.army.rows[index][2]):
-            self.action(1730,1220,210,'Reinforce',self.reinforce)
+            self.command('Reinforce',self.reinforce)
         if kind=='army':
-            self.action(2990,1220,161,'Deploy',lambda:self.move(self.stage),bool(unit))
-        self.action(3590,1220,200,'Undeploy',lambda:self.move(0),owned and b.army.rows[index][1]!=0)
-        self.action(45,2055,295,'Exit',self.cancel)
-        self.action(3545,2055,240,'Ready',lambda:self.owner.finish_planning(self,True))
-        self.action(3300,2055,220,'Undo',self.undo,bool(b.history))
-        if self.notice:
-            self.a.text(385,2083,self.notice,22,GOLD,BODY,'l',2860)
+            self.command('Deploy',lambda:self.move(self.stage),bool(unit))
+        self.command('Undeploy',lambda:self.move(0),owned and b.army.rows[index][1]!=0)
+        x,y,w,h=self.view.footer
+        self.action(x,y,w,'Exit',self.cancel,height=h)
+        self.action(3840-x-240,y,240,'Ready',lambda:self.owner.finish_planning(self,True),height=h)
+        self.action(3840-x-485,y,220,'Undo',self.undo,bool(b.history),height=h)
+        notice=self.notice or self.files.mod_notice
+        if not notice:
+            from conquest import RESOURCES
+            notice='    '.join(k.upper()+' '+display_points(b.info[k]) for k in b.economy.get('start',{})
+                               if k not in RESOURCES and k in b.info)
+        if notice:
+            self.a.text(x+w+40,y+h/2,notice,22,GOLD,BODY,'l',max(1,3840-2*x-w-600))
 
     def autosave(self):
         self.save_job=None
@@ -813,7 +965,6 @@ class Planner(tk.Toplevel):
         if self.base is None or scale!=self.scale:
             self.scale=scale
             self.images.clear()
-            self.loading_tile=None
             self.backdrop()
         self.left,self.top=(w-round(3840*scale))//2,(h-round(2160*scale))//2
         self.preview_visible=False
@@ -833,7 +984,7 @@ class Planner(tk.Toplevel):
         self.a.img.paste(self.base)
         if self.pending is None:
             self.header()
-            for kind in PANELS:
+            for kind in self.view.cards:
                 self.grid(kind)
             self.controls()
         else:
@@ -869,8 +1020,8 @@ class Planner(tk.Toplevel):
         if self.tree_canvas:
             self.scroll_tree()
             return
-        if dirty=={'specs'}:
-            box=tuple(map(self.a.u,(2995,1370,3785,2033)))
+        if dirty=={'specs'} and 'specs' in self.view.boxes:
+            box=tuple(map(self.a.u,corners(self.view.boxes['specs'])))
             self.hits=[h for h in self.hits if h[4]!='spec-group' and not (h[4]=='scroll' and h[7][0]=='specs')]
             self.a.img.paste(self.base.crop(box),box)
             self.draw_specs()
@@ -878,14 +1029,14 @@ class Planner(tk.Toplevel):
             self.area.delete('specs')
             self.area.create_image(self.left+box[0],self.top+box[1],image=self.patches['specs'],anchor='nw',tags='specs')
             return
-        if not dirty.issubset(PANELS):
+        if not dirty.issubset(self.view.cards):
             self.refresh()
             return
         for kind in dirty:
-            x,w,_=PANELS[kind]
+            x,top,w,height,_=self.view.cards[kind]
             self.hits=[h for h in self.hits if not (h[4] in ('scroll','card') and h[7][0]==kind)]
             u=self.a.u
-            box=(u(x+w-34 if kind=='store' else x+4),u(351),u(x+w-3),u(1209))
+            box=(u(x+w-34 if kind=='store' else x+4),u(top),u(x+w-3),u(top+height))
             self.a.img.paste(self.base.crop(box),box)
             self.grid(kind,scrolling=True)
             if kind=='store':
@@ -914,18 +1065,16 @@ class Planner(tk.Toplevel):
         self.refresh()
 
     def draw_tree_overlay(self):
-        # Keep the existing army frame. The scrolling canvas covers the middle,
-        # so only upload the narrow bands of controls above and below it.
         self.hide_tip(self.area)
         self.area.delete('tree-frame')
-        u=self.a.u
-        self.area.create_rectangle(self.left+u(199),self.top+u(7),self.left+u(3641),
-                                   self.top+u(2152),fill='#100f0e',outline=EDGE,tags='tree-frame')
-        self.area.create_rectangle(self.left+u(300),self.top+u(154),self.left+u(3540),
-                                   self.top+u(2045),fill='#1b1816',outline=EDGE,tags='tree-frame')
         self.research_screen(overlay=True)
-        for name,y,bottom in [('tree-head',7,179),('tree-foot',2037,2153)]:
-            box=tuple(map(u,(199,y,3642,bottom)))
+        # Only upload the exposed bands. The Tk canvas owns the viewport.
+        x,y,w,h=self.tree_view.viewport
+        for name,rect in [('tree-head',(199,7,3642,y)),('tree-foot',(199,y+h,3642,2153)),
+                          ('tree-left',(199,y,x,y+h)),('tree-right',(x+w,y,3642,y+h))]:
+            box=tuple(map(self.a.u,rect))
+            if box[2]<=box[0] or box[3]<=box[1]:
+                continue
             self.patches[name]=ImageTk.PhotoImage(self.a.img.crop(box),master=self)
             self.area.create_image(self.left+box[0],self.top+box[1],anchor='nw',
                                    image=self.patches[name],tags='tree-frame')
@@ -939,59 +1088,76 @@ class Planner(tk.Toplevel):
             self.mount_tree()
 
     def research_screen(self,overlay=False):
+        from research_view import ResearchView
         a,b=self.a,self.model
-        if overlay:
-            # The central canvas obscures the body, paint only the exposed bands.
-            a.rect(199,7,3442,174,'#100f0e',EDGE)
-            a.rect(199,2034,3442,118,'#100f0e',EDGE)
-        else:
-            a.rect(199,7,3442,2145,'#100f0e',EDGE)
-        a.text(245,61,'RESEARCH TREE',24)
-        self.action(3555,26,63,'Close',self.cancel,True,'X')
-        if overlay:
-            a.rect(300,154,3240,28,'#1b1816',EDGE)
-            a.rect(300,2034,3240,11,'#1b1816',EDGE)
-        else:
-            a.rect(300,154,3240,1891,'#1b1816',EDGE)
         order,cost=b.research_plan(self.pending)
         self.remaining=Decimal(b.info['rp'])-cost
-        coords={key:(410+x*215,284+y*258) for key,t in b.tech.items() for x,y in [t['pos']]}
-        for dim,kind,end in ((0,'horizontal',3390),(1,'tree',1900)):
-            mx=max(0,max(p[dim] for p in coords.values())-end)
-            self.offset[kind]=min(mx,self.offset[kind])
-            self.limits[kind]=mx
-        self.coords=coords
-        self.available=self.known.union(order)
-        self.hit(3494,194,40,1815,'scroll',None,data=('tree',194,1815,False))
-        self.hit(323,151,3140,28,'scroll',None,data=('horizontal',323,3140,True))
-        self.action(300,2050,242,'Unselect all',self.tree,bool(order))
         total='Cost: '+amount(cost)+'/'+display_points(b.info['rp'])
-        color=RED if self.remaining<0 else WHITE
-        span=self.skin.face(total,BODY,max(8,a.u(34)),color,0).width/a.s
-        a.text(1894,2077,total,34,color,BODY,'c')
-        self.icon(a,'rp',1906+span/2,2077,44)
-        self.action(3170,2050,370,'Research selected',self.apply_research,bool(order) and self.remaining>=0)
+        span=self.skin.face(total,BODY,max(8,a.u(34)),WHITE,0).width
+        counter_width=min(600,math.ceil(span/(2*a.s))+2)
+        fresh=not overlay or not self.tree_canvas
+        if fresh or counter_width!=self.tree_view.counter_width:
+            view=ResearchView(self.files,counter_width)
+            if not fresh and view.viewport!=self.tree_view.viewport:
+                self.tree_canvas.destroy()
+                self.tree_canvas=None
+                self.nodes.clear()
+                fresh=True
+            self.tree_view=view
+        if fresh:
+            a.rect(199,7,3442,2145,self.theme.fill,self.theme.edge)
+            self.tree_view.background(a,self.theme)
+            a.text(245,61,'RESEARCH TREE',24)
+        else:
+            for box,image in self.tree_clean:
+                a.img.paste(image,box)
+        # Restore the original pixels beneath translucent controls on selection changes.
+        self.tree_clean=[]
+        for key in ('btn_clear','btn_research','available_rp','icon'):
+            if key in self.tree_view.boxes:
+                x,y,w,h=self.tree_view.boxes[key]
+                box=tuple(map(a.u,(x,y,x+w+1,y+h+1)))
+                self.tree_clean.append((box,a.img.crop(box)))
+        self.action(3555,26,63,'Close',self.cancel,True,'X')
+        a.rect(320,95,3200,48,self.theme.fill)
         a.text(1920,119,self.notice,19,GOLD,BODY,'c',3000)
+        self.available=self.known.union(order)
+        self.coords,self.limits=self.tree_view.graph(b.tech)
+        for kind,limit in self.limits.items():
+            self.offset[kind]=min(limit,max(0,self.offset[kind]))
+        for box,data in self.tree_view.tracks(self.limits):
+            if self.limits[data[0]]:
+                self.hit(*box,'scroll',None,data=data)
+        self.tree_view.controls(self,total,bool(order))
 
     def mount_tree(self):
         u=self.a.u
-        c=self.tree_canvas=tk.Canvas(self.area,bg='#181614',highlightthickness=0)
-        c.place(x=self.left+u(305),y=self.top+u(179),width=u(3195),height=u(1858))
-        c.configure(scrollregion=(0,0,u(3195+self.limits['horizontal']),u(1858+self.limits['tree'])))
+        x,y,w,h=self.tree_view.viewport
+        if not w or not h:
+            return
+        left,top,right,bottom=map(u,(x,y,x+w,y+h))
+        c=self.tree_canvas=tk.Canvas(self.area,bg=self.theme.fill,highlightthickness=0)
+        c.place(x=self.left+left,y=self.top+top,width=right-left,height=bottom-top)
+        c.configure(scrollregion=(0,0,right-left+u(self.limits['horizontal']),bottom-top+u(self.limits['tree'])))
         c.bind('<MouseWheel>',self.wheel)
-        c.bind('<Button-1>',self.node_click)
+        if 'unitsContainer' not in self.tree_view.disabled and 'scrollPane' not in self.tree_view.disabled:
+            c.bind('<Button-1>',self.node_click)
         c.bind('<Motion>',self.node_hover)
         c.bind('<Leave>',lambda e:self.hide_tip(c))
+        # Reuse exactly the visible slice of the frame and banner at every scroll position.
+        self.tree_tile=ImageTk.PhotoImage(self.a.img.crop((left,top,right,bottom)),master=self)
+        self.tree_backdrop=c.create_image(0,0,anchor='nw',image=self.tree_tile)
         self.links={}
         self.line_selection=set(self.pending)
         self.node_states={}
-        for key,(x,y) in self.coords.items():
-            for req in self.model.tech[key]['requires']:
-                if req in self.coords:
-                    px,py=self.coords[req]
-                    line=c.create_line(u(px-305),u(py-179),u(x-305),u(y-179),
-                                  fill='#89704d' if key in self.pending else '#524c46',width=max(1,u(3)))
-                    self.links.setdefault(key,[]).append(line)
+        if 'linesContainer' not in self.tree_view.hidden:
+            for key,(x,y) in self.coords.items():
+                for req in self.model.tech[key]['requires']:
+                    if req in self.coords:
+                        px,py=self.coords[req]
+                        line=c.create_line(u(px),u(py),u(x),u(y),
+                                      fill='#89704d' if key in self.pending else '#524c46',width=max(1,u(3)))
+                        self.links.setdefault(key,[]).append(line)
         self.scroll_tree()
 
     def scroll_tree(self):
@@ -999,12 +1165,15 @@ class Planner(tk.Toplevel):
         u=self.a.u
         ox,oy=self.offset['horizontal'],self.offset['tree']
         self.hide_tip(c)
-        c.xview_moveto(ox/(3195+self.limits['horizontal']))
-        c.yview_moveto(oy/(1858+self.limits['tree']))
+        _,_,width,height=self.tree_view.viewport
+        c.xview_moveto(ox/(width+self.limits['horizontal']))
+        c.yview_moveto(oy/(height+self.limits['tree']))
+        if self.tree_backdrop is not None:
+            c.coords(self.tree_backdrop,c.canvasx(0),c.canvasy(0))
         if self.node_job:
             self.after_cancel(self.node_job)
         visible={key:(x,y) for key,(x,y) in self.coords.items()
-                 if ox+120<x<ox+3700 and oy-130<y<oy+2350}
+                 if ox-180<x<ox+width+180 and oy-230<y<oy+height+230}
         for key in self.nodes.keys()-visible.keys():
             item,_=self.nodes.pop(key)
             c.delete(item)
@@ -1018,14 +1187,12 @@ class Planner(tk.Toplevel):
         self.visible_nodes=iter(changes)
         self.node_job=self.after(1,self.draw_nodes)
         self.area.delete('slider')
-        for kind,x,y,w,h in [('tree',3504,194,20,45),('horizontal',323,155,45,18)]:
-            limit=self.limits[kind]
-            if not limit:
-                continue
-            if kind=='tree':
-                y+=1770*oy/limit
+        for (x,y,w,h),(kind,start,length,horizontal) in self.tree_view.tracks(self.limits):
+            delta=(length-45)*self.offset[kind]/max(1,self.limits[kind])
+            if horizontal:
+                x,y,w,h=start+delta,y+3,45,h-6
             else:
-                x+=3095*ox/limit
+                x,y,w,h=x+4,start+delta,w-8,45
             self.area.create_rectangle(self.left+u(x),self.top+u(y),self.left+u(x+w),self.top+u(y+h),
                                        fill=EDGE,outline=GOLD,tags='slider')
 
@@ -1041,7 +1208,7 @@ class Planner(tk.Toplevel):
                 item=self.nodes[key][0]
                 c.itemconfigure(item,image=image)
             else:
-                item=c.create_image(u(x-305),u(y-179),image=image,tags=('node',key))
+                item=c.create_image(u(x),u(y),image=image,tags=('node',key))
             self.nodes[key]=(item,image)
             self.node_states[key]=state
             if time.perf_counter()>=until:
@@ -1146,27 +1313,22 @@ class Planner(tk.Toplevel):
             self.patches.pop(tag,None)
         self.rotation=None
         self.preview_visible=False
-        self.hits=[h for h in self.hits if h[1]<1215]
+        self.hits=[h for h in self.hits if h[4]=='card' or h[4]=='scroll' and h[7][0] in self.view.cards
+                   or h[4] in ('Reinforcements','Support') or h[4].startswith('Stage ')]
         self.limits.pop('specs',None)
-        # The empty loading pane is the same for each new selection. Reuse it
-        # rather than copying millions of center pixels through Tk each time.
         u=self.a.u
-        sides=[tuple(map(u,coords)) for coords in (
-            (44,1215,3798,1289),(44,1289,714,2035),
-            (2969,1289,3798,2035),(44,2035,3798,2110))]
-        center=tuple(map(u,(714,1289,2969,2035)))
-        for box in sides+[center]:
+        # The buttons may be above or beside their lists in overridden views.
+        rects=[self.view.boxes[k] for k in set(self.view.actions.values()) if k in self.view.boxes]
+        rects.append((0,self.view.footer[1],3840,self.view.footer[3]))
+        sides=[tuple(map(u,corners(box))) for box in rects]
+        if all(self.view.inspector[2:]):
+            sides.append(tuple(map(u,corners(self.view.inspector))))
+        for box in sides:
             self.a.img.paste(self.base.crop(box),box)
         self.controls()
         images=[]
-        for box in sides+[center]:
-            loading=box==center and self.preview_visible and self.frame_key is None
-            if loading and self.loading_tile:
-                photo=self.loading_tile
-            else:
-                photo=ImageTk.PhotoImage(self.a.img.crop(box),master=self)
-                if loading:
-                    self.loading_tile=photo
+        for box in sides:
+            photo=ImageTk.PhotoImage(self.a.img.crop(box),master=self)
             images.append(photo)
             self.area.create_image(self.left+box[0],self.top+box[1],image=photo,anchor='nw',tags='inspection')
         self.patches['inspection']=images
@@ -1189,6 +1351,8 @@ class Planner(tk.Toplevel):
             self.drag=h
             self.dragging(event)
         elif h[4]=='card':
+            if GRID[h[7][0]] in self.view.disabled:
+                return
             self.drag=h
             self.focus_part=self.hover_id=0
             self.selected=h[7]
@@ -1201,18 +1365,20 @@ class Planner(tk.Toplevel):
             if double:
                 self.drag=None
                 if kind=='store':
-                    self.safe(self.recruit if index in self.known else self.tree)
+                    action='Recruit' if index in self.known else 'Research tree'
+                    if self.view.active(self.view.actions[action]):
+                        self.safe(self.recruit if index in self.known else self.tree)
                 else:
                     self.safe(lambda:self.move(self.stage if kind=='army' else 0))
             else:
                 # A drag does not need an intermediate preview of the source.
                 self.draw_selection()
-        else:
+        elif h[5]:
             self.safe(h[5])
 
     def picked(self,event):
-        x=event.x-self.left-self.a.u(714)
-        y=event.y-self.top-self.a.u(1289)
+        x=event.x-self.left-self.a.u(self.view.preview[0])
+        y=event.y-self.top-self.a.u(self.view.preview[1])
         if self.picks is not None and 0<=x<self.picks.width and 0<=y<self.picks.height:
             return self.picks.getpixel((x,y))
         return 0
@@ -1334,9 +1500,9 @@ class Planner(tk.Toplevel):
             return
         x,y=self.locate(event)
         kind,index=h[7]
-        target=next((panel for panel,(left,width,_) in PANELS.items()
-                     if 267<=y<=1214 and left<=x<=left+width),None)
-        if kind=='store' and target in ('army','stage') and (dragged or self.drag_distance_met(event)):
+        target=self.view.target(x,y)
+        if (kind=='store' and target in ('army','stage') and self.view.active('btn_buy_reinforcements')
+                and (dragged or self.drag_distance_met(event))):
             self.safe(lambda:self.recruit(self.stage if target=='stage' else 0))
         elif kind=='stage' and target=='army':
             self.safe(lambda:self.move(0))
@@ -1349,14 +1515,13 @@ class Planner(tk.Toplevel):
         x,y=self.locate(event)
         if self.pending is not None:
             kind='horizontal' if event.state&1 else 'tree'
-        elif 714<x<2969 and 1289<y<2035 and self.preview_visible:
+        elif self.preview_visible and contains(self.view.preview,x,y):
             self.zoom=1/max(.25,min(1/.45,1/self.zoom-event.delta/3000))
             self.paint_preview()
             return
-        elif y>1280:
-            kind='specs' if x>2990 else 'members'
         else:
-            kind='store' if x<1510 else 'army' if x<2980 else 'stage'
+            kind=next((key for key in ('specs','members') if key in self.view.boxes and
+                       contains(self.view.boxes[key],x,y)),self.view.target(x,y))
         if self.limits.get(kind):
             step=2 if kind in ('members','specs') else 129 if kind=='tree' else 118
             self.offset[kind]=min(self.limits[kind],max(0,self.offset[kind]-round(step*event.delta/120)))
@@ -1378,9 +1543,9 @@ class Planner(tk.Toplevel):
         # grids and the loaded squad intact, even on a high-DPI screen.
         kind,index=self.selected
         key=index if kind=='store' else self.model.army.rows[index][0]
-        self.hits=[h for h in self.hits if not 1280<=h[1]<2040]
+        self.hits=[h for h in self.hits if not contains(self.view.inspector,h[0],h[1])]
         self.limits.pop('specs',None)
-        box=tuple(map(self.a.u,(50,1284,3790,2040)))
+        box=tuple(map(self.a.u,corners(self.view.inspector)))
         self.a.img.paste(self.base.crop(box),box)
         self.preview_visible=False
         self.describe(key,kind,index)
@@ -1411,6 +1576,8 @@ class Planner(tk.Toplevel):
         self.refresh()
 
     def target(self,n):
+        if n!=6 and not 1<=n<=len(self.model.economy['caps']):
+            return
         self.stage=n
         self.offset['stage']=0
         if self.selected[0]=='stage':
@@ -1468,10 +1635,18 @@ class Planner(tk.Toplevel):
             self.model.reinforce(index,True)
             self.refresh()
 
+    def repair(self):
+        indices=self.model.army.group(self.selected[1])
+        mp,ap=self.model.repair(indices)
+        prompt=f'Repair broken components for {amount(mp)} MP and {amount(ap)} AP?'
+        if messagebox.askyesno('Repair vehicle',prompt,parent=self):
+            self.model.repair(indices,True)
+            self.refresh()
+
     def resupply(self,all_units):
-        indices=range(len(self.model.army.rows)) if all_units else [self.selected[1]]
+        indices=range(len(self.model.army.rows)) if all_units else self.model.army.group(self.selected[1])
         cost=amount(self.model.supplies(indices))
-        if messagebox.askyesno('Resupply','Top up partial infantry ammo stacks for '+cost+' AP?',parent=self):
+        if messagebox.askyesno('Resupply','Top up infantry and vehicle ammunition for '+cost+' AP?',parent=self):
             self.model.supplies(indices,True)
             self.refresh()
 

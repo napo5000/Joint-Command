@@ -31,6 +31,52 @@ class TestExchange(unittest.TestCase):
             self.assertEqual(peer.events.get(timeout=4)['kind'],'connected')
         return host,guest,code
 
+    def test_mismatched_versions_block_both_peers_before_sync(self):
+        from app_version import VERSION
+        host,guest=Session(),Session()
+        self.addCleanup(host.close)
+        self.addCleanup(guest.close)
+        guest.version='0.99'
+        guest.join(host.host('127.0.0.1'))
+        for peer in (host,guest):
+            warning=peer.events.get(timeout=4)
+            self.assertEqual(warning['kind'],'version_mismatch')
+            for word in (VERSION,'0.99','Install the latest version'):
+                self.assertIn(word,warning['reason'])
+            self.assertFalse(peer.connected)
+            self.assertIsNone(peer.peer_profile)
+            self.assertTrue(peer.out.empty())
+
+    def test_unlabelled_profile_never_opens_a_campaign(self):
+        from session import frame
+        from unittest.mock import Mock
+        sock=Mock()
+        raw=frame(dict(kind='profile',squad_share=1))
+        sock.recv.side_effect=[raw[:4],raw[4:]]
+        peer=Session()
+        peer.pump(sock)
+        self.assertFalse(peer.connected)
+        self.assertIn('older or unknown',peer.events.get_nowait()['reason'])
+
+    def test_incompatible_guest_does_not_consume_a_party_slot(self):
+        from party import Party
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            host=Party(4,Path(tmp)/('a'*64+'.json'),'127.0.0.1')
+            guest=Session()
+            try:
+                guest.identity=lambda campaign:'1'*32
+                guest.version='0.99'
+                guest.join(host.code)
+                self.assertEqual(guest.events.get(timeout=4)['kind'],'version_mismatch')
+                event=host.seats[1].link.events.get(timeout=4)
+                self.assertEqual(event['kind'],'version_mismatch')
+                self.assertEqual(host.identities,{})
+                self.assertFalse(host.connected)
+            finally:
+                guest.close()
+                host.close()
+
     def test_preview_burst_during_busy_ui(self):
         host,guest,_=self.local_pair()
         for n in range(40):

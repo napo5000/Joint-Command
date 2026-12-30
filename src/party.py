@@ -34,6 +34,7 @@ class Seat:
     stages: tuple=()
     unlocked: tuple=()
     army: str=''
+    preview_snapshot: str=None
     receipt: str=None
     pending: deque=field(default_factory=deque)
 
@@ -156,19 +157,25 @@ class Party:
         if self.listener.done.is_set():
             return
         key=next((k for k,v in self.identities.items() if v==identity),None)
-        if key is None:
+        new_player=key is None
+        if new_player:
             key=next((str(i) for i in self.seats if str(i) not in self.identities),None)
             if key is None:
                 sock.sendall(b'FL')
                 return
-            updated={**self.identities,key:identity}
-            atomic_json(self.allocation,updated)
-            self.identities=updated
         link=self.seats[int(key)].link
         if link.worker and link.worker.is_alive():
             sock.sendall(b'IN')
             return
-        return link
+        sock.sendall(b'OK')
+        profile=link.handshake(sock)
+        if profile is None:
+            return
+        if new_player:
+            updated={**self.identities,key:identity}
+            atomic_json(self.allocation,updated)
+            self.identities=updated
+        return link,profile
 
 
 def check_size(meta,count):
@@ -252,7 +259,7 @@ def read_board(app,msg):
     rows=[]
     for row in msg['rows']:
         rows.append(member(str(row['name'])[:64],str(row['status'])[:32],str(row['army'])[:24],
-            peer_card.amounts(row['balances']),ally_roster.decode(row['stages']),
+            peer_card.amounts(row['balances'],app.rules),ally_roster.decode(row['stages']),
             ally_roster.decode_unlocks(row['unlocked']),row['connected'] is True))
     app.board=rows
     peer_card.refresh(app)
@@ -290,8 +297,13 @@ def send_campaign(app,packet,meta,only=None):
         if only and only!=i:
             continue
         s.withdraw()
-        s.balances=s.receipt=None
-        s.stages=s.unlocked=()
+        s.receipt=None
+        # A returning player can reconnect after their result was acknowledged.
+        # Keep their preview only for the exact same campaign revision.
+        if meta or s.preview_snapshot!=packet['snapshot']:
+            s.balances=None
+            s.stages=s.unlocked=()
+        s.preview_snapshot=packet['snapshot']
         if not s.joined or not s.link.connected:
             continue
         data=dict(packet,seat=i,commanders=app.party_size,protocol=3)
@@ -381,6 +393,14 @@ def received(app,i,m):
         # snapshot for just one player and skip the others' next round.
         if app.net.connected:
             app.publish()
+            # publish() invalidates the previous board. Seed the new one
+            # from the verified returns until the next live planner update.
+            for seat,s in app.net.seats.items():
+                saved=results[seat-1]
+                s.stages=ally_roster.deployment(saved)
+                s.unlocked=ally_roster.unlocked(saved)
+                s.balances=peer_card.amounts(saved.info,app.rules)
+                s.army=saved.info['army']
     app.render()
 
 
@@ -393,6 +413,10 @@ def host_event(app,m,out,compatible,army_id):
         return
     i=m['_seat']
     s=net.seats[i]
+    if k=='version_mismatch':
+        app.error=f"Player {i+1} - {m['reason']}"
+        app.render()
+        return
     if k=='lost':
         was_joined=s.joined
         s.pending.clear()
@@ -427,7 +451,7 @@ def host_event(app,m,out,compatible,army_id):
     elif k=='balances':
         if m.get('snapshot')!=app.snapshot:
             return
-        s.balances=peer_card.amounts(m.get('values'))
+        s.balances=peer_card.amounts(m.get('values'),app.rules)
         s.stages=ally_roster.decode(m.get('stages')) or ()
         s.unlocked=ally_roster.decode_unlocks(m.get('unlocked'))
         if m.get('status') in ('Building army','Connected','Choosing faction'):
@@ -467,7 +491,7 @@ def host_event(app,m,out,compatible,army_id):
                           and len(raw.encode('utf8'))<256) else ''
         s.roster=ally
         s.revision=m['revision']
-        s.balances=peer_card.amounts(ally.info)
+        s.balances=peer_card.amounts(ally.info,app.rules)
         s.stages=ally_roster.deployment(ally)
         s.unlocked=ally_roster.unlocked(ally)
         s.army=ally.info['army']

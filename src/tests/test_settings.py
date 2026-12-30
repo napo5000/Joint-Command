@@ -21,10 +21,22 @@ class SettingsTests(TestCase):
         self.assertEqual(read(),settings.Automation(False,False))
         read().change(self.out,'auto_load',True)
         self.assertEqual(read(),settings.Automation(True,False))
-        (self.out/'settings.json').write_text('{"auto_map":"on","auto_load":1}')
-        self.assertEqual(read(),settings.Automation(False,False))
-        (self.out/'settings.json').write_text('incomplete')
-        self.assertEqual(read(),settings.Automation(False,False))
+        read().change(self.out,'auto_invite',False)
+        self.assertEqual(read(),settings.Automation(True,False,False))
+        read().change(self.out,'auto_map',True)
+        self.assertEqual(read(),settings.Automation(True,True,False))
+        read().change(self.out,'auto_invite',True)
+        self.assertEqual(read(),settings.Automation())
+
+    def test_invite_preference_upgrade_and_corruption(self):
+        path=self.out/'settings.json'
+        path.write_text('{"auto_load":false,"auto_map":true}')
+        self.assertEqual(settings.Automation.read(self.out),settings.Automation(False,True,True))
+        for value in ('{"auto_map":"on","auto_load":1}', 'incomplete', '[]', '{}',
+                      '{"auto_load":false,"auto_map":false,"auto_invite":"true"}'):
+            with self.subTest(value=value):
+                path.write_text(value)
+                self.assertEqual(settings.Automation.read(self.out),settings.Automation(False,False,False))
 
     def test_confirmation_and_lobby_guard(self):
         app=SimpleNamespace(net=SimpleNamespace(connected=False),invite='',waiting=None,
@@ -51,7 +63,7 @@ class SettingsTests(TestCase):
 
     def test_manager_applies_manual_options_to_next_launch(self):
         app=Mock(native_enabled=True,party_size=2,round_id='round',sandbox=False,
-                 automation=settings.Automation(False,False),reload_pending=(self.out/'state',None,None))
+                 automation=settings.Automation(False,False,False),reload_pending=(self.out/'state',None,None))
         app.transfer.active=None
         app.net.connected=True
         (self.out/'state').write_text('{}')
@@ -61,7 +73,7 @@ class SettingsTests(TestCase):
             request.return_value.auto_load=False
             manager.Manager.begin_launch(app,'Test')
             start.assert_called_once()
-            self.assertEqual(request.call_args.kwargs,dict(auto_load=False,auto_map=False))
+            self.assertEqual(request.call_args.kwargs,dict(auto_load=False,auto_map=False,auto_invite=False))
             self.assertIs(app.transfer.active,request.return_value)
 
     def test_setup_retry_after_uninstall_has_no_effect(self):

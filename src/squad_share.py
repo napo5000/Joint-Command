@@ -6,7 +6,7 @@ import re
 import uuid
 from share_panel import confirm
 
-from capacity import shared_unit
+from capacity import shared_unit, unit_cp, within_cp
 from conquest import Army, check, refs
 from slots import atomic_json,fingerprint
 
@@ -62,7 +62,7 @@ def contents(rules,squad):
             check(equipment and all(key not in f['units'] for f in rules['factions'].values()),
                   'Cannot share this squad with the active mods.')
         else:
-            cost+=unit['cp']
+            cost+=unit_cp(unit,key)
         specs[key]=unit
     return specs,cost
 
@@ -89,14 +89,14 @@ def send(app,p,index,out):
         kept=b.army.subset([None if i in group else s for i,(_,s,_) in enumerate(b.army.rows)])
         specs,_=contents(app.rules,squad)
         names=' + '.join(p.title_for(key) for key in specs)
+        selected=confirm(p,names)
+        if selected is None or selected is False:
+            return
         target=None
         if getattr(app,'party_size',2)>2:
-            target=app.share_target
-            check(target is not None and target!=app.seat and app.party_members()[target]['connected'],
-                  'Select a connected recipient in the lobby.')
-            p.share_peer=target
-        if not confirm(p,names):
-            return
+            target=selected
+            check(type(target) is int and 0<=target<app.party_size and target!=app.seat
+                  and app.party_members()[target]['connected'],'This player disconnected. Select a teammate again.')
         check(planning(app) and app.planner is p and signature(b.army)==before,'Campaign changed. Reconnect before sharing.')
         app.save_draft(p)
         packet=dict(kind='share_squad',token=uuid.uuid4().hex,snapshot=app.snapshot,
@@ -108,6 +108,10 @@ def send(app,p,index,out):
         b.sharing=True
     pending=json.loads(path.read_text(encoding='utf8'))
     check(signature(b.army)==pending['before'],'The sending draft changed. Restore it before retrying.')
+    if getattr(app,'party_size',2)>2:
+        destination=pending['packet'].get('target')
+        check(type(destination) is int and 0<=destination<app.party_size and destination!=app.seat
+              and app.party_members()[destination]['connected'],'The recipient is offline. Retry when they rejoin.')
     try:
         app.net.out.put_nowait(pending['packet'])
     except Full:
@@ -146,11 +150,11 @@ def deliver(app,p,packet,receipt):
     check(isinstance(scene,str) and len(scene)<=2**20,'Invalid squad.')
     squad=Army(scene)
     specs,cost=contents(app.rules,squad)
-    check(b.used()+cost<=b.economy['total'],'Not enough army CP.')
+    check(within_cp(b.economy,b.used()+cost),'Not enough army CP.')
     merged=b.army.combine(squad)
     names=' + '.join(p.title_for(key) for key in specs)
     unpriced=None in specs.values()
-    check(confirm(p,names,receiving=True),'Squad declined.')
+    check(confirm(p,names,receiving=True,sender=packet.get('sender') if getattr(app,'party_size',2)>2 else None),'Squad declined.')
     check(planning(app) and app.planner is p and before==signature(b.army),'The receiving draft changed.')
     app.save_draft(p)
     atomic_json(receipt,dict(before=before,after=signature(merged)))
@@ -199,8 +203,6 @@ def event(app,packet,out):
         if packet.get('target')!=app.seat:
             return
         reply['target']=packet['sender']
-        if p:
-            p.share_peer=packet['sender']
     try:
         check(packet.get('snapshot')==app.snapshot and packet.get('rules_id')==app.rules_id,
               'Campaign changed. Reconnect and retry.')

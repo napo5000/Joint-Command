@@ -1,13 +1,27 @@
-"""ImageGen menu sprite strip embedded for source and one-file Windows builds."""
+"""Tintable button icons for source and one-file Windows builds."""
 from base64 import b64decode
 from functools import lru_cache
 from io import BytesIO
+from math import cos, sin, tau
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 
 LABELS = ('Host', 'Join', 'Continue', 'New campaign', 'Paste',
-          'Connect', 'Create invitation', 'Copy code', 'Leave', 'Build Army')
+          'Connect', 'Create invitation', 'Copy code', 'Leave', 'Build Army', 'Settings')
+
+
+def _gear():
+    """Eight broad teeth and a clear hub at the menu's 19 px icon size."""
+    mask = Image.new('L', (128, 128))
+    draw = ImageDraw.Draw(mask)
+    for tooth in range(8):
+        angle = tooth * tau / 8
+        draw.polygon([(64 + r*cos(angle + a), 64 + r*sin(angle + a))
+                      for r, a in ((43, -.24), (61, -.14), (61, .14), (43, .24))], fill=255)
+    draw.ellipse((16, 16, 111, 111), fill=255)
+    draw.ellipse((42, 42, 85, 85), fill=0)
+    return mask
 
 
 @lru_cache(maxsize=1)
@@ -18,9 +32,12 @@ def _strip():
 
 @lru_cache(maxsize=80)
 def _sprite(index, size, color):
-    strip = _strip()
-    start = index * strip.height
-    mask = strip.crop((start, 0, start + strip.height, strip.height))
+    if LABELS[index] == 'Settings':
+        mask = _gear()
+    else:
+        strip = _strip()
+        start = index * strip.height
+        mask = strip.crop((start, 0, start + strip.height, strip.height))
     icon = Image.new('RGBA', (size, size), color)
     icon.putalpha(mask.resize(icon.size, Image.Resampling.LANCZOS))
     return icon

@@ -304,10 +304,10 @@ class OnlineTests(TestCase):
         receive(host,'connected')
         receive(guest,'connected')
         for day in (1,2):
-            if day>1:
-                host.auto_sync(20)
-                host.auto_sync(23)
+            # The guest can edit immediately, even if the host's editor
+            # has already paused the save watcher after the last report.
             receive(guest,'army')
+            self.assertEqual(guest.other.info['playedGames'],str(day-1))
             guest.publish()
             receive(host,'army')
             receive(guest,'synced')
@@ -374,7 +374,13 @@ class OnlineTests(TestCase):
             req.finish.assert_called_once()
         self.assertTrue(state.with_name('returned.txt').exists())
         self.pipe(host,self.guest)
+        self.assertTrue(host.net.out.empty())
         self.pipe(self.guest,host)
+        self.assertEqual(self.pipe(host,self.guest)['kind'],'army')
+        self.assertEqual(self.guest.other.info['playedGames'],host.local.info['playedGames'])
+        # The regular save watcher must not send it again and reset an editor.
+        host.auto_sync(20)
+        host.auto_sync(23)
         for player in host,self.guest:
             self.assertEqual(player.report.gains,dict(mp='5.75',ap='1.5',rp='0.5',sp='1.5'))
             self.assertEqual(player.balances['mp'],player.local.info['mp'])
@@ -385,6 +391,56 @@ class OnlineTests(TestCase):
         req,state=self.end_native()
         battle=self.host.returned[0]
         battle.write(self.folder,'Host',dict(battle.info,mp='800'),battle.army).replace(battle.path)
+        self.host.advance_return(14)
+        req.finish.assert_not_called()
+        self.assertIsNone(self.host.returned)
+        self.assertFalse(state.with_name('returned.txt').exists())
+
+    def test_new_seed_between_polls_keeps_home_request_and_prompts_after_sync(self):
+        host,guest=self.host,self.guest
+        host.native_enabled=True
+        self.prepare()
+        state=active(host.local,self.out)
+        combined=Save(host.local.path)
+        self.assertIsNone(host.find_result(state))
+        info=dict(combined.info,seed='3819277253',playedGames='1',mp='176.75')
+        combined.write(self.folder,'Host',info,combined.army).replace(host.local.path)
+        host.error='Wrong result or campaign'
+        req=Mock(round_id=host.round_id,registration='',returning=False,done=False)
+        host.transfer.active=req
+        host.check_prepared(state)
+        self.assertTrue(host.returned)
+        self.assertFalse(host.error)
+        now=host.detected
+        with patch.object(m,'game_windows',return_value=[(1,64)]):
+            host.advance_return(now+4)
+            req.finish.assert_called_once_with(host.returned[0])
+            req.returning=req.done=True
+            host.read_game.return_value=GameState(True,None,200,-1,self.session)
+            host.advance_return(now+5)
+        with patch.object(m.return_prompt,'show') as show:
+            host.maybe_return_prompt()
+            self.pipe(host,guest)
+            guest.maybe_return_prompt()
+            show.assert_not_called()
+            self.pipe(guest,host)
+            host.maybe_return_prompt()
+            host.maybe_return_prompt()
+            show.assert_called_once_with(host)
+            self.pipe(host,guest)
+            guest.maybe_return_prompt()
+            guest.maybe_return_prompt()
+            self.assertEqual(show.call_count,2)
+            show.assert_called_with(guest)
+        for player in (host,guest):
+            self.assertEqual(player.local.info['seed'],'15')
+            self.assertEqual(player.local.info['playedGames'],'1')
+
+    def test_stale_sandbox_export_does_not_finish_or_commit(self):
+        req,state=self.end_native()
+        old=Save(self.guest_save.path)
+        self.host.game_result=lambda _:old
+        old.path.write_bytes(b'new export being written')
         self.host.advance_return(14)
         req.finish.assert_not_called()
         self.assertIsNone(self.host.returned)
@@ -422,6 +478,8 @@ class OnlineTests(TestCase):
         self.assertNotIn('t3476_40',self.guest.local.army.text())
         self.assertIn('boots',self.host.local.army.text())
         self.assertIn(('t3476_40','+1 in reserve'),self.host.report.changes)
+        self.assertEqual(self.host.report.captures,(('t3476_40',1),))
+        self.assertEqual(self.guest.report.captures,())
 
     def test_verified_trophy_returns_without_prompt(self):
         from test_debrief import trophy
@@ -435,6 +493,8 @@ class OnlineTests(TestCase):
         self.pipe(self.host,self.guest)
         self.assertIn('t3476_40',self.guest.local.army.text())
         self.assertNotIn('t3476_40',self.host.local.army.text())
+        self.assertEqual(self.host.report.captures,())
+        self.assertEqual(self.guest.report.captures,(('t3476_40',1),))
 
     def test_both_armies_wiped_out_can_rebuild(self):
         from conquest import Army

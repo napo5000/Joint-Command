@@ -1,4 +1,4 @@
-"""Offline two-window UI walkthrough. Runs only in a dedicated --sandbox process."""
+"""Offline two to four player lobby. Runs only in a dedicated --sandbox process."""
 from copy import copy
 from decimal import Decimal
 import json
@@ -9,8 +9,9 @@ from uuid import uuid4
 import tkinter as tk
 
 from detection import GameState,game_state
+from app_version import APP_TITLE
 from conquest import Army, Save, read_state
-from slots import atomic_json, fingerprint, lobby_copy
+from slots import atomic_json, confirm_result, fingerprint, lobby_copy
 import os
 from lobby_overlay import lobby_status
 from conquest_menu import BG,PANEL,INK,DIM,GOLD,RULE
@@ -18,9 +19,11 @@ from conquest_menu import BG,PANEL,INK,DIM,GOLD,RULE
 
 class LocalSession:
     can_share=True
+    shared=True
+    peer_steam_id=0
     def __init__(self,lab):
         self.lab=lab
-        self.events=Queue()
+        self.events=Queue(maxsize=256)
         self.out=Queue()
         self.connected=False
         self.peer=None
@@ -34,7 +37,7 @@ class LocalSession:
         import secrets
         from session import invitation
         self.lab.listener=self
-        self.code=invitation(secrets.token_bytes(32))
+        self.code=invitation(secrets.token_bytes(32),shared=hasattr(self,'route'))
         return self.code
 
     def join(self,code):
@@ -43,9 +46,19 @@ class LocalSession:
             raise ValueError('Choose a campaign in the sandbox host window first.')
         if code!=host.code:
             raise ValueError('Paste the current sandbox invitation.')
+        guest=next((g for g in self.lab.guests if g.net is self),None)
+        if not guest:
+            raise ValueError('Use one of the player windows to join the host.')
+        if hasattr(host,'route'):
+            # The same party host and seat events as an online session, with
+            # fixed local identities so a reconnect returns to the right seat.
+            index=self.lab.guests.index(guest)+1
+            host=self.lab.host.net.seats[index].link
+            if host.connected:
+                raise ValueError('This player is already connected.')
         self.peer,host.peer=host,self
         self.out,host.out=host.events,self.events
-        host.peer_profile=self.lab.ally.self_profile
+        host.peer_profile=guest.self_profile
         self.peer_profile=self.lab.host.self_profile
         host.peer_faction=self.peer_faction=None
         for side in (host,self):
@@ -97,15 +110,17 @@ def live_copy(exported,state,local):
     mapped.info=dict(live.info,name=local.info['name'])
     if live.info['playedGames']==meta['shared']['playedGames']:
         if not lobby_copy(mapped,state,meta):
-            raise ValueError('The GOH test save no longer matches the two armies.')
-        if meta.get('lobby_seed')!=live.info['seed']:
+            raise ValueError('The GOH test save no longer matches the sandbox armies.')
+        if live.info['seed']!=meta['shared']['seed'] and meta.get('lobby_seed')!=live.info['seed']:
             meta['lobby_seed']=live.info['seed']
             atomic_json(state,meta)
         return None
-    read_state(state,mapped)
+    confirm_result(mapped,state,source=live)
     with TemporaryDirectory(dir=local.path.parent) as tmp:
         path=mapped.write(Path(tmp),meta['name'],mapped.info,mapped.army)
         read_state(state,Save(path))
+        if fingerprint(live.path)!=live.digest:
+            raise ValueError('GOH updated the battle result. Checking the new save.')
         path.replace(local.path)
     return live
 
@@ -133,7 +148,7 @@ def example_capture(save,rules):
 
 
 class Sandbox:
-    def __init__(self,m,folder):
+    def __init__(self,m,folder,*,use_game_mods=False):
         self.m=m
         self.live_home=m.HOME
         self.overlay_factory=m.LobbyOverlay
@@ -142,6 +157,23 @@ class Sandbox:
         self.listener=None
         self.paused=False
         self.closed=False
+        self.mods=None
+        self.active=None
+        mod_notice=''
+        if use_game_mods:
+            from operation import campaign_mods
+            profiles=[p.name for p in (self.live_home/'profiles').glob('*') if p.is_dir() and p.name.isdigit()]
+            try:
+                profile=profiles[0] if len(profiles)==1 else None
+                if not profile and profiles:
+                    live=game_state(self.live_home,m.game_started())
+                    profile=live.session[2] if live.session else None
+                if profile in profiles:
+                    self.active=campaign_mods(self.live_home,profile,m.game_root())
+                elif profiles:
+                    mod_notice='Open GoH on your preferred profile, then reopen F8 to test active mods.'
+            except (OSError,ValueError) as exc:
+                mod_notice=str(exc)
         self.state=GameState(True,None,10,-1,(1,1,'123'))
         m.HOME=folder
         m.OUT=folder/'Joint Command'
@@ -149,17 +181,19 @@ class Sandbox:
         (folder/'log').mkdir()
         (folder/'log/game.log').write_text('GATES OF HELL - v1.069.0')
         # Only the explicit host Open GOH action crosses into the live profile.
-        m.Session=lambda:LocalSession(self)
-        from peer_profile import decode_profile,local_profile
-        name,avatar=decode_profile(local_profile())
-        ally_profile=(name or 'Riley',avatar)
-        m.persona=lambda:ally_profile[0]
+        m.Session=m.party.Session=lambda:LocalSession(self)
+        m.persona=lambda:'Riley'
         m.LobbyOverlay=lambda:None
         m.game_windows=lambda:[]
         lab=self
 
         class Preview(m.Manager):
             sandbox=True
+            def configure_party(self,*args,**kwargs):
+                super().configure_party(*args,**kwargs)
+                if self is lab.host:
+                    lab.set_count(self.party_size)
+
             def detect_host(self,force=False):
                 pass
 
@@ -173,6 +207,12 @@ class Sandbox:
 
             def game_result(self,battle):
                 return lab.live_result or battle
+
+            def maybe_return_prompt(self):
+                # The simulated seats all share this PC. Only a real GOH
+                # export should notify the player, once on the host window.
+                if lab.exported and self is lab.host:
+                    super().maybe_return_prompt()
 
             def return_menu(self):
                 if not lab.exported or self.round_id!=lab.export_round:
@@ -218,11 +258,11 @@ class Sandbox:
                 else:
                     super().poll()
 
+        self.preview=Preview
         self.host=h=Preview()
-        self.ally=g=Preview()
-        h.self_profile=('Morgan',None)
-        g.self_profile=ally_profile
-        g.switch('guest')
+        h.party_name='Morgan'
+        h.self_profile=(h.party_name,None)
+        self.guests=[]
         self.panel=p=tk.Toplevel(h,bg=BG)
         from game_backdrop import decorate
         from goh_ui import menu_action
@@ -231,33 +271,120 @@ class Sandbox:
         p.resizable(False,False)
         u=h.u
         self.status=tk.StringVar(p)
-        self.notice=tk.StringVar(p)
+        self.notice=tk.StringVar(p,value=mod_notice)
         for text,var,color in [('UI SANDBOX',None,GOLD),('Open GOH adds a real test save.',None,DIM),
                                ('',self.status,INK)]:
             tk.Label(p,text=text,textvariable=var,fg=color,bg=BG,anchor='w',justify='left',
                      font=h.font(22 if text=='UI SANDBOX' else 14,True),wraplength=u(300)).pack(
                          fill='x',padx=u(16),pady=u(5))
-        for name,fn in [('Create sample lobby',self.sample),('Connect ally',self.connect),
-                        ('Ready ally',self.ready_ally),('Ready host',self.ready_host),
-                        ('Simulate load',self.load),('Finish battle',self.finish),
-                        ('Finish with capture',lambda:self.finish(capture=True)),
-                        ('Disconnect ally',self.disconnect),('Show sync error',self.error),
-                        ('Pause / resume updates',self.pause),('Reset sandbox',self.reset)]:
-            row=h.frame(p,fill='x',padx=u(14),pady=u(2))
-            tk.Button(row,text=name,bg=PANEL,fg=INK,font=h.font(15),relief='flat',
-                      activebackground=RULE,activeforeground=INK,cursor='hand2',anchor='w',
-                      padx=u(12),command=menu_action(h.art_root,lambda f=fn:self.action(f))).pack(fill='x')
+        def row(*actions):
+            bar=h.frame(p,fill='x',padx=u(14),pady=u(3))
+            buttons=[]
+            for i,(name,fn) in enumerate(actions):
+                bar.columnconfigure(i,weight=1,uniform='actions')
+                button=tk.Button(bar,text=name,bg=PANEL,fg=INK,font=h.font(14),relief='flat',
+                                 activebackground=RULE,activeforeground=INK,cursor='hand2',
+                                 padx=u(6),pady=u(5),command=menu_action(h.art_root,lambda f=fn:self.action(f)))
+                button.grid(row=0,column=i,sticky='ew',padx=u(2))
+                buttons.append(button)
+            return buttons
+        self.count_buttons=row(*[(f'{n} players',lambda n=n:self.choose_count(n)) for n in (2,3,4)])
+        self.focus_buttons=row(*[(name,lambda i=i:self.focus_player(i))
+                                  for i,name in enumerate(('Host','P2','P3','P4'))])
+        self.mod_button,=row(('GoH mods off',self.toggle_mods))
+        row(('Create sample lobby',self.sample))
+        row(('Connect allies',self.connect),('Ready allies',self.ready_ally))
+        row(('Ready host',self.ready_host),('Simulate load',self.load))
+        row(('Finish battle',self.finish),('With capture',lambda:self.finish(capture=True)))
+        self.disconnect_button,_=row(('Disconnect P2',self.disconnect),('Show sync error',self.error))
+        row(('Pause / resume',self.pause),('Reset sandbox',self.reset))
         tk.Label(p,textvariable=self.notice,bg=BG,fg=GOLD,justify='left',wraplength=u(290),
                  font=h.font(14)).pack(fill='x',padx=u(12),pady=u(8))
         width=h.winfo_screenwidth()
-        for window,title,x,y in [(p,'Admin',0,0),(h,'Host',u(330),0),(g,'Ally',u(1000),u(65))]:
-            window.title('Sandbox   /   '+title+'   ·   Joint Command')
+        for window,title,x,y in [(p,'Admin',0,0),(h,'Host',u(350),0)]:
+            window.title(f'Sandbox   /   {title}   ·   {APP_TITLE}')
             window.protocol('WM_DELETE_WINDOW',self.close)
             window.geometry(f'+{min(x,max(0,width-u(670)))}+{y}')
+        self.set_count(2)
+        if self.active:
+            self.toggle_mods()
+        else:
+            self.mod_button.configure(text='No active GoH mods',state='disabled')
         self.update()
 
+    @property
+    def ally(self):
+        return self.guests[0]
+
+    def choose_count(self,count):
+        if count==len(self.guests)+1:
+            return
+        if self.host.invite or any(a.net.connected or a.planner or a.campaign_page or a.grab_current()
+                                   for a in [self.host,*self.guests]):
+            raise ValueError('Reset the sandbox before changing players.')
+        self.set_count(count)
+
+    def toggle_mods(self):
+        if self.host.invite or any(a.net.connected or a.planner or a.campaign_page for a in [self.host,*self.guests]):
+            raise ValueError('Reset the sandbox before changing mods.')
+        self.mods=None if self.mods else self.active
+        self.mod_button.configure(text='GoH mods on' if self.mods else 'GoH mods off',
+                                  fg=GOLD if self.mods else INK)
+        for a in [self.host,*self.guests]:
+            self.set_profile_mods(a.profile.get())
+
+    def set_profile_mods(self,profile):
+        from mod_stack import save_stack
+        # Only the list of enabled layers is mirrored to a disposable profile.
+        path=self.m.HOME/'profiles'/profile/'options.set'
+        path.write_text('{mods '+(save_stack(self.mods) or '')+'}',encoding='utf8')
+
+    def set_count(self,count):
+        if count not in (2,3,4):
+            raise ValueError('Choose two to four players.')
+        h=self.host
+        self.target=1
+        self.disconnect_button.configure(text='Disconnect P2')
+        while len(self.guests)>=count:
+            self.dispose(self.guests.pop())
+        while len(self.guests)<count-1:
+            index=len(self.guests)+1
+            profile=str(123+index)
+            (self.m.HOME/'profiles'/profile/'campaign').mkdir(parents=True,exist_ok=True)
+            self.set_profile_mods(profile)
+            g=self.preview()
+            g.profiles=[profile]
+            g.profile.set(profile)
+            g.party_name=('Riley','Casey','Jordan')[index-1]
+            g.self_profile=(g.party_name,None)
+            g.switch('guest')
+            self.guests.append(g)
+            g.title(f'Sandbox   /   P{index+1}   ·   {g.party_name}   ·   {APP_TITLE}')
+            g.protocol('WM_DELETE_WINDOW',self.close)
+            x=min(h.u(995+index*38),max(0,h.winfo_screenwidth()-h.u(680))) - h.u((index-1)*54)
+            y=min(h.u(54*index),max(0,h.winfo_screenheight()-h.u(550)))
+            g.geometry(f'+{max(0,x)}+{y}')
+        h.commanders.set(count)
+        for n,b in enumerate(self.count_buttons,2):
+            b.configure(bg=GOLD if n==count else PANEL,fg=BG if n==count else INK)
+        for i,b in enumerate(self.focus_buttons):
+            b.configure(state='normal' if i<count else 'disabled')
+        self.panel.lift()
+
+    def focus_player(self,index):
+        a=([self.host]+self.guests)[index]
+        if index:
+            self.target=index
+            self.disconnect_button.configure(text=f'Disconnect P{index+1}')
+        window=a.planner or a.campaign_page or a
+        window.deiconify()
+        window.lift()
+        self.panel.lift()
+
     def update(self):
-        self.status.set(('Paused\n' if self.paused else '')+
+        joined=sum(g.net.connected for g in self.guests)
+        self.status.set(('Paused   ·   ' if self.paused else '')+
+                        f'{1+joined}/{1+len(self.guests)}   ·   '+
                         (lobby_status(self.host) or self.host.ready or self.host.status()))
         self.panel.after(200,self.update)
 
@@ -272,52 +399,66 @@ class Sandbox:
         self.paused=not self.paused
 
     def reset(self):
-        if any(a.planner or a.grab_current() for a in (self.host,self.ally)):
+        if any(a.planner or a.grab_current() for a in [self.host,*self.guests]):
             raise ValueError('Close the editor or dialog first.')
         self.paused=False
         self.exported=None
         self.state=GameState(True,None,10,-1,(1,1,'123'))
-        for a,role in ((self.host,'host'),(self.ally,'guest')):
+        for a in [self.host,*self.guests]:
             a.leave()
             a.code.set('')
-            a.switch(role)
+            a.switch('host' if a is self.host else 'guest')
+        self.host.commanders.set(1+len(self.guests))
 
     def sample(self):
         self.reset()
         m=self.m
-        files=m.Resources(m.game_root(),None,menu='create')
+        files=m.Resources(m.game_root(),self.mods,menu='create')
         try:
+            from operation import settings
+            regions,sizes,_=settings(files)
+            region=next(iter(regions))
+            pairs=regions[region]
+            army,enemy=('ger','rus') if ('ger','rus') in pairs else pairs[0]
             save=m.campaign_setup.create(m.HOME,m.OUT,files,'123','Exercise '+uuid4().hex[:5],
-                                         'ger','rus','standard','normal')
+                                         army,enemy,'standard','normal',region=region,
+                                         size='Normal' if 'Normal' in sizes else next(iter(sizes)))
         finally:
             files.close()
-        self.host.select_campaign(save)
+        self.host.select_campaign(save,commanders=1+len(self.guests))
 
     def connect(self):
         if not self.listener:
             raise ValueError('Create a sample lobby or choose a campaign in the host window.')
-        if self.ally.net.connected:
+        if all(g.net.connected for g in self.guests):
             raise ValueError('Already connected.')
-        self.ally.switch('guest')
-        self.ally.code.set(self.listener.code)
-        self.ally.connect()
+        for g in self.guests:
+            if not g.net.connected:
+                g.switch('guest')
+                g.code.set(self.listener.code)
+                g.connect()
 
     def ready_ally(self):
-        a=self.ally
-        if not a.net.connected or not a.other or a.sent or a.round_id:
+        if any(not a.net.connected or not a.other or a.round_id for a in self.guests):
             raise ValueError('Connect first and wait for faction selection.')
-        if not a.local:
-            if 'Britain' in a.factions:
-                a.faction.set('Britain')
-            a.build_army()
-        elif not a.planner:
-            a.open_planner()
-        self.ready(a)
+        for index,(a,side) in enumerate(zip(self.guests,('eng','usa','fin'))):
+            if a.sent:
+                continue
+            if not a.planner:
+                if not a.local:
+                    if a.factions.get(a.faction.get())==self.host.local.info['army']:
+                        other=[label for label,v in a.factions.items() if v!=self.host.local.info['army']]
+                        if other:
+                            a.faction.set(next((label for label,v in a.factions.items() if v==side),other[index%len(other)]))
+                    a.build_army()
+                else:
+                    a.open_planner()
+            self.ready(a)
 
     def ready_host(self):
         a=self.host
         if not a.net.connected or not a.local or a.round_id:
-            raise ValueError('Connect both windows before readying up.')
+            raise ValueError('Connect the players before readying up.')
         if not a.planner:
             a.open_host_planner()
         self.ready(a)
@@ -329,8 +470,20 @@ class Sandbox:
         model=editor.model
         if not any(s==1 for _,s,_ in model.draft.army.rows):
             unit={'ger':'squad_sicherung_con(ger)','eng':'squad_rear_echelon_early_con(eng)'}.get(model.info['army'])
-            if not unit:
-                raise ValueError('Pick a squad in the editor and select Ready.')
+            known=model.known()
+            eligible=[]
+            for key,spec in model.units.items():
+                if key not in known or not spec['crew'] or 'sp' in spec or Decimal(spec['mp'])>Decimal(model.info['mp']):
+                    continue
+                try:
+                    model.fits(key,1)
+                except ValueError:
+                    continue
+                eligible.append(key)
+            if unit not in eligible:
+                if not eligible:
+                    raise ValueError('Pick a squad in the editor and select Ready.')
+                unit=min(eligible,key=lambda k:(bool(model.units[k]['vehicles']),Decimal(model.units[k]['mp']),k))
             model.recruit(unit,1)
         a.finish_planning(editor,True)
 
@@ -355,7 +508,7 @@ class Sandbox:
     def load(self):
         a=self.host
         if not a.reload_pending:
-            raise ValueError('Ready both players and wait for the merged save.')
+            raise ValueError('Ready all players and wait for the merged save.')
         self.exported=None
         a.transfer.clear()
         self.state=GameState(True,None,10,-1,(1,1,'123'))
@@ -380,27 +533,38 @@ class Sandbox:
         a.last_check=0
 
     def disconnect(self):
-        if not self.ally.net.connected:
+        guest=self.guests[self.target-1]
+        if not guest.net.connected:
             raise ValueError('Connect the ally first.')
-        self.ally.net.close()
-        self.ally.event(dict(kind='lost',reason='Simulated disconnect.'))
+        guest.net.close()
+        guest.event(dict(kind='lost',reason='Simulated disconnect.'))
 
     def error(self):
-        for a in (self.host,self.ally):
-            a.event(dict(kind='sync_error',reason='Check both game versions.'))
+        for a in [self.host,*self.guests]:
+            a.event(dict(kind='sync_error',reason='Check all game versions.',_seat=self.target))
+
+    @staticmethod
+    def dispose(app):
+        from menu_warmup import clear
+        clear(app)
+        app.transfer.clear()
+        if app.overlay:
+            app.overlay.close()
+        if app.resources:
+            app.resources.close()
+        app.net.close()
+        # Each player owns a Tk interpreter. Its queued callbacks otherwise
+        # survive until the remaining player windows pump the next event.
+        for timer in app.tk.splitlist(app.tk.call('after','info')):
+            app.tk.call('after','cancel',timer)
+        app.destroy()
 
     def close(self):
         if self.closed:
             return
         self.closed=True
-        for app in (self.ally,self.host):
-            app.transfer.clear()
-            if app.overlay:
-                app.overlay.close()
-            if app.resources:
-                app.resources.close()
-            app.net.close()
-            app.destroy()
+        for app in [*self.guests,self.host]:
+            self.dispose(app)
 
 
 def walkthrough(lab):
@@ -463,7 +627,23 @@ def walkthrough(lab):
     assert h.report and g.report and h.report.gains==g.report.gains
     assert h.report.gains['mp']=='100' and h.report.gains['rp']=='1'
     assert len(h.report.changes)==1 and not g.report.changes
+    wait_for(lambda:g.other and g.other.info['playedGames']==h.local.info['playedGames'])
+    check_cards()
     key=h.report.changes[0][0]
+    assert h.report.captures==((key,1),) and not g.report.captures
+    from ally_roster import CaptureList
+    def lists(parent):
+        for child in parent.winfo_children():
+            if isinstance(child,CaptureList):
+                yield child
+            yield from lists(child)
+    captures,=lists(h.canvas)
+    assert captures.photos.get(key) and not list(lists(g.canvas))
+    captures.c.event_generate('<Motion>',x=h.u(10),y=h.u(10))
+    assert captures.c.find_withtag('tip')
+    captures.hide()
+    for view in (h.roster_views[0],g.roster_views[1]):
+        assert key in {tile[2] for tile in view.tiles}
     assert any(name==key and stage==0 for name,stage,_ in h.local.army.rows)
     assert not any(name==key for name,_,_ in g.local.army.rows)
     lab.disconnect()
@@ -471,12 +651,58 @@ def walkthrough(lab):
     lab.reset()
 
 
+def party_walkthrough(lab,count):
+    """Drive the same party UI through a full round, without launching GoH."""
+    import time
+    lab.choose_count(count)
+    lab.sample()
+    lab.connect()
+    h=lab.host
+    players=[h,*lab.guests]
+    def wait_for(condition):
+        deadline=time.monotonic()+35
+        while not condition():
+            if time.monotonic()>deadline:
+                raise TimeoutError([(a.seat,a.error,a.ready,a.note) for a in players])
+            h.update()
+            time.sleep(.03)
+    wait_for(lambda:all(g.other and len(g.board)==count for g in lab.guests))
+    assert len(h.party_seats.rows)==count and h.net.all_connected
+    assert [a.seat for a in players]==list(range(count))
+    for app in players:
+        assert [view.seat for view in app.roster_views]==list(range(count))
+        assert [view.master for view in app.roster_views]==app.party_seats.rows
+        assert [view.mine for view in app.roster_views]==[i==app.seat for i in range(count)]
+    lab.focus_player(count-1)
+    lab.disconnect()
+    wait_for(lambda:not h.net.seats[count-1].joined)
+    assert all(g.net.connected for g in lab.guests[:-1])
+    lab.connect()
+    wait_for(lambda:h.net.all_connected and lab.guests[-1].other)
+    lab.ready_ally()
+    wait_for(lambda:h.net.complete and not any(g.syncing for g in lab.guests))
+    lab.ready_host()
+    wait_for(lambda:h.reload_pending)
+    assert len({a.local.path for a in players})==count
+    assert len(Save(h.local.path).army.rows)==count
+    lab.load()
+    wait_for(lambda:all(g.round_id for g in lab.guests))
+    lab.finish()
+    wait_for(lambda:all(a.report for a in players) and not h.waiting)
+    assert all(a.local.info['playedGames']=='1' and len(a.local.army.rows)==1 for a in players)
+    assert sum(Decimal(a.report.gains['mp']) for a in players)==200
+    lab.reset()
+
+
 def run(m,smoke=False,demo=False):
     with TemporaryDirectory(prefix='JointCommandSandbox-') as tmp:
-        lab=Sandbox(m,Path(tmp))
+        lab=Sandbox(m,Path(tmp),use_game_mods=not (smoke or demo))
         try:
             if smoke:
                 walkthrough(lab)
+                for count in (3,4):
+                    party_walkthrough(lab,count)
+                lab.choose_count(2)
             else:
                 if demo:
                     lab.sample()

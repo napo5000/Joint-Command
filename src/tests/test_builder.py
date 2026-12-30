@@ -30,7 +30,7 @@ class BuilderTests(unittest.TestCase):
         from ui_sandbox import example_capture
         from capacity import validate_pair
         rules=self.rules
-        self.assertNotIn('rus',rules['factions'])
+        self.assertIn('rus',rules['factions'])
         draft=self.b.draft
         draft.army=example_capture(draft,rules)
         captured=Builder(draft,rules)
@@ -65,8 +65,31 @@ class BuilderTests(unittest.TestCase):
         self.rifle='squad_sicherung_con(ger)'
         self.officer='single_officer(ger)'
 
+    def test_recruitment_balance_tracks_spending_undo_and_fractional_prices(self):
+        b=self.b
+        b.info['mp']='81'
+        gun='75mm_leig18'
+        b.research(gun)
+        self.assertEqual(b.recruitment_cost(gun),('360','mp',Decimal('-279')))
+        with self.assertRaisesRegex(ValueError,r'Not enough MP\. You need 279 more'):
+            b.recruit(gun,0)
+        self.assertEqual(b.info['mp'],'81')
+        self.assertFalse(b.army.rows)
+        b.units[self.officer]=dict(b.units[self.officer],mp='81.0001')
+        self.assertEqual(b.recruitment_cost(self.officer)[2],Decimal('-0.0001'))
+        b.info['mp']='81.0001'
+        self.assertEqual(b.recruitment_cost(self.officer)[2],0)
+        b.recruit(self.officer,0)
+        self.assertLess(b.recruitment_cost(self.rifle)[2],0)
+        b.undo()
+        self.assertGreater(b.recruitment_cost(self.rifle)[2],0)
+
     def test_drag_buy_targets_and_rejections(self):
         editor=Planner.__new__(Planner)
+        from army_view import ArmyView
+        files=Resources(self.root,'',menu='load')
+        self.addCleanup(files.close)
+        editor.view=ArmyView(files)
         editor.model=self.b
         editor.stage=1
         editor.offset={}

@@ -7,12 +7,13 @@ from unittest import TestCase
 from unittest.mock import patch
 import json
 
+import debrief
 import test_conquest
 from capacity import host_warning, online_rules, validate_party, display_points, reward_shares
 from client import (campaign_size, client_path, host_budget, host_roster, initial_grant,
                     save_host_budget, sync_slot)
 from conquest import Army, MID, RESOURCES, Save, join_party, ownership, read_state, refs, split
-from slots import atomic_json, prepare_slot, publish_new, restore, verify_prepared
+from slots import active, atomic_json, prepare_slot, publish_new, restore, verify_prepared
 
 
 class PartyCampaignTests(TestCase):
@@ -156,6 +157,23 @@ class PartyCampaignTests(TestCase):
             self.assertEqual(sum(shares),delta)
             self.assertGreaterEqual(min(shares),0)
 
+    def test_missed_lobby_with_only_last_ally_surviving_preserves_party(self):
+        for count in (3,4):
+            with self.subTest(count=count):
+                crew=self.party(count)
+                joint=self.join(crew)
+                local=prepare_slot(crew[0],joint)
+                survivors=local.army.subset([None]*(len(local.army.rows)-1)+[2])
+                info=dict(local.info,seed='3800000001',playedGames='1')
+                local.write(self.out,local.path.stem,info,survivors).replace(local.path)
+                battle=Save(local.path)
+                state=active(battle,self.out)
+                self.assertEqual(state,joint.with_name('commanders.json'))
+                self.assertEqual(campaign_size(battle,self.out),count)
+                self.assertEqual(ownership(read_state(state,battle),battle.army),[count-1])
+                paths=split(battle,state,self.out,[])
+                self.assertEqual([Save(p).info['seed'] for p in paths],[self.host.info['seed']]*count)
+
     def test_first_publication_undo_and_lobby_seed(self):
         crew=self.party(4)
         staged=self.out/'Campaigns'/'123'
@@ -224,12 +242,22 @@ class PartyCampaignTests(TestCase):
         self.assertEqual(len(split(result,state,self.out,[])),4)
 
     def test_controller_evidence_routes_new_equipment_to_fourth_reserve(self):
-        path=self.join(self.party(4))
+        crew=self.party(4)
+        path=self.join(crew)
         state=path.with_name('commanders.json')
         result=Save(path)
         result.info['playedGames']='1'
+        result.info['mp']=str(Decimal(result.info['mp'])+40)
+        # Two deployed squads temporarily crew P4's capture. P1 also
+        # receives two unclaimed guns, both of the same model.
+        for name,stage,ids in result.army.rows[:4]:
+            if name=='scout':
+                result.army.parts.append(f'{{Link {next(iter(refs(ids)))} {{0xf045 "gunner"}}}}')
         result.army.rows.append(('captured',0,' 0xf045'))
         result.army.parts.append('{Entity "captured" 0xf045 {MID 880}}')
+        for key in ('0xf046','0xf047'):
+            result.army.rows.append(('gun',0,' '+key))
+            result.army.parts.append(f'{{Entity "gun" {key}}}')
         result=Save(result.write(self.root,path.stem,result.info,result.army))
         meta=read_state(state,result)
         atomic_json(state.with_name('control.json'),dict(digest=result.digest,round=meta['native'],
@@ -238,3 +266,11 @@ class PartyCampaignTests(TestCase):
         returned=[Save(p) for p in split(result,state,self.out,[])]
         self.assertEqual([i for i,p in enumerate(returned) if 'captured' in p.army.text()],[3])
         self.assertIn(('captured',0,' 0xf045'),returned[3].army.rows)
+        reports=[debrief.host_report(meta,returned[0])]
+        reports.extend(debrief.report(old.info,old.army,new) for old,new in zip(crew[1:],returned[1:]))
+        self.assertEqual([r.captures for r in reports],[(('gun',2),),(),(),(('captured',1),)])
+        self.assertEqual([r.gains['mp'] for r in reports],['10']*4)
+        for saved in returned:
+            self.assertIn(('scout',2),[r[:2] for r in saved.army.rows])
+            self.assertNotIn('"gunner"',saved.army.text())
+            self.assertIn('"driver"',saved.army.text())

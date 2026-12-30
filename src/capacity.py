@@ -1,6 +1,7 @@
 """Shared battle limits and each commander's independent online allowance."""
 
 from decimal import Decimal, ROUND_DOWN
+from math import isfinite
 
 COMMANDERS = 2  # Default for existing campaigns and two-player manifests.
 _STAGES = ('I', 'II', 'III', 'IV', 'V')
@@ -43,13 +44,52 @@ def reward_shares(delta, balances):
     return [delta-(count-1)*share]+[share]*(count-1)
 
 
+def unit_cp(unit, name):
+    """Read the decimal spelling of a JSON number before doing arithmetic."""
+    cp = unit.get('cp')
+    bonus = unit.get('command_bonus')
+    if (type(cp) not in (int, float) or (type(cp) is float and not isfinite(cp))
+            or (cp < 0 and (type(bonus) not in (int, float) or bonus != -cp))):
+        raise ValueError(f'{name} has an invalid CP cost. Check the host catalog.')
+    return Decimal(str(cp))
+
+
+def within_cp(economy, used, stage=None):
+    """Compare against the undivided team cap to avoid rounded thirds."""
+    team = economy.get('team_cp')
+    limits = team or economy
+    count = economy.get('commanders', COMMANDERS) if team else 1
+    if stage is None:
+        cap = limits['total']
+    elif stage == 6:
+        cap = limits.get('special', 0)
+    elif 1 <= stage <= len(limits['caps']):
+        cap = limits['caps'][stage-1]
+    else:
+        return False
+    return Decimal(str(used)) * count <= Decimal(str(cap))
+
+
+def display_cp(value):
+    """Keep every cost digit, including prices smaller than one thousandth."""
+    if value == '?':
+        return value
+    text = format(Decimal(str(value)), 'f')
+    return text.rstrip('0').rstrip('.') if '.' in text else text
+
+
 def display_points(value):
     """Fit recurring shares into the UI without rounding up spendable points."""
-    text=str(value)
+    # Fractional CP caps are JSON numbers. Preserve short terminating shares
+    # (e.g. 5.125 / 4), while keeping the existing compact resource display.
+    text=display_cp(value) if type(value) is float else str(value)
     whole,_,fraction=text.partition('.')
     fraction=fraction.rstrip('0')
-    if len(fraction)>3:
-        fraction=fraction[:2].rstrip('0')
+    if len(fraction)>(8 if type(value) is float else 3):
+        places=2
+        if type(value) is float and whole=='0':
+            places+=len(fraction)-len(fraction.lstrip('0'))
+        fraction=fraction[:places].rstrip('0')
     return whole+'.'+fraction if fraction else whole
 
 
@@ -66,13 +106,14 @@ def online_rules(rules, commanders=None):
     base = rules['economy']
     commanders = commander_count(base.get('commanders',COMMANDERS) if commanders is None else commanders)
     team = base.get('team_cp') or {k: base[k] for k in ('caps', 'total', 'special') if k in base}
-    if len(team['caps']) != len(_STAGES):
+    if not 1 <= len(team['caps']) <= len(_STAGES):
         raise ValueError('Invalid campaign stages or commander count.')
     def share(value):
-        if type(value) is not int or value < 0:
+        if type(value) not in (int, float) or value < 0 or (type(value) is float and not isfinite(value)):
             raise ValueError('Invalid campaign CP limit.')
-        # Keep fractional shares. Whole-point unit costs disallow borrowing.
-        return value // commanders if value % commanders == 0 else value / commanders
+        # JSON-compatible preview. Admission uses the original team limit.
+        part = Decimal(str(value)) / commanders
+        return int(part) if part == int(part) else float(part)
     economy = dict(base, team_cp=team, caps=[share(cp) for cp in team['caps']], total=share(team['total']))
     if commanders != COMMANDERS:
         economy['commanders']=commanders
@@ -113,7 +154,7 @@ def shared_unit(rules,key):
     choices=[f['units'][key] for f in rules['factions'].values() if key in f['units']]
     if key in rules.get('captures',{}):
         choices.append(rules['captures'][key])
-    if choices and 'sp' not in choices[0] and all(u==choices[0] for u in choices):
+    if choices and 'sp' not in choices[0] and not choices[0].get('offmap') and all(u==choices[0] for u in choices):
         return dict(choices[0],owned_only=True)
 
 
@@ -130,9 +171,13 @@ def _validate(players,rules,commanders=None):
         for name, stage, ids in save.army.rows:
             if not 0 <= stage <= 6:
                 raise ValueError(f'{player} unit {name} is in an unsupported stage.')
+            if len(stages) < stage < 6:
+                raise ValueError(f'{player} stage {_STAGES[stage-1]} is unavailable. Move {name} to reserve.')
             if 1 <= stage <= 5 and not refs(ids):
                 raise ValueError(f'{player} unit {name} has no survivors. Reinforce it or move it to reserve.')
             unit = units.get(name) or shared_unit(rules,name)
+            if unit and unit.get('offmap') and 1 <= stage <= 5:
+                raise ValueError(f'{player} unit {name} is an off-map action. Move it to reserve.')
             if unit is None and player=='Host':
                 costs=rules.get('host_cp',{}).get(faction,{})
                 if name in costs:
@@ -143,16 +188,15 @@ def _validate(players,rules,commanders=None):
                     continue
                 raise ValueError(f'{player} stage {_STAGES[stage-1]} has unknown CP for {name}. '
                                  'Move it to reserve before preparing co-op.')
-            cp = unit.get('cp')
-            if type(cp) is not int or cp < 0:
-                raise ValueError(f'{player} unit {name} has an invalid CP cost. Check the host catalog.')
+            cp = unit_cp(unit, f'{player} unit {name}')
             total += cp
             if 1 <= stage <= 5:
                 stages[stage-1] += cp
-        for label, used, cap in zip(_STAGES, stages, limits['caps'], strict=True):
-            if used > cap:
-                raise ValueError(f'{player} stage {label} uses {used} CP. The limit is {display_points(cap)} CP. '
+        for stage, (used, cap) in enumerate(zip(stages, limits['caps'], strict=True), 1):
+            label = _STAGES[stage-1]
+            if not within_cp(limits, used, stage):
+                raise ValueError(f'{player} stage {label} uses {display_cp(used)} CP. The limit is {display_points(cap)} CP. '
                                  'Move units to another stage or reserve.')
-        if total > limits['total']:
-            raise ValueError(f'{player} army uses {total} CP including reserves. '
+        if not within_cp(limits, total):
+            raise ValueError(f'{player} army uses {display_cp(total)} CP including reserves. '
                              f"The limit is {display_points(limits['total'])} CP. Dismiss units to free up CP.")

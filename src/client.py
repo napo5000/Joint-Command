@@ -7,7 +7,7 @@ import tempfile
 import json
 from decimal import Decimal
 
-from conquest import Army, Save, PERSONAL, RESOURCES, check
+from conquest import Army, Save, PERSONAL, resource_keys, check, same_setting
 from capacity import COMMANDERS, commander_count, guest_share, reserved
 from slots import replace, atomic_json
 
@@ -46,7 +46,7 @@ def campaign_size(host,out):
     return _allocation(host,out)[0]
 
 
-def initial_grant(host, out, starting=None, commanders=COMMANDERS):
+def initial_grant(host, out, starting=None, commanders=COMMANDERS, *, rules=None):
     """Return each guest's share and lock the party size for this campaign."""
     commander_count(commanders)
     count,grant=_allocation(host,out)
@@ -56,7 +56,9 @@ def initial_grant(host, out, starting=None, commanders=COMMANDERS):
     # A new campaign may require a purchase before GOH enables the first save.
     # Charge that purchase to the host, leaving the ally's starting share intact.
     balances=starting or host.info
-    grant={k:format(guest_share(balances[k],commanders).normalize(),'f') for k in RESOURCES}
+    resources=resource_keys(rules)
+    check(all(k in balances for k in resources),'Missing mod resource balance. Check this campaign and mod order.')
+    grant={k:format(guest_share(balances[k],commanders).normalize(),'f') for k in resources}
     if commanders!=COMMANDERS:
         grant['commanders']=commanders
     atomic_json(_share_path(host,out,host.path.parent),grant)
@@ -101,8 +103,8 @@ def host_budget(source,grant,out):
     return draft
 
 
-def save_host_budget(draft,grant,out):
-    personal={k:draft.info[k] for k in (*RESOURCES,'unlockedResearch') if k in draft.info}
+def save_host_budget(draft,grant,out,*,rules=None):
+    personal={k:draft.info[k] for k in (*resource_keys(rules),'unlockedResearch') if k in draft.info}
     atomic_json(host_draft_path(draft,out),dict(grant=grant,personal=personal,scene=draft.army.text()))
 
 
@@ -147,15 +149,15 @@ def planning_save(host, personal=None, faction=None, rules=None):
             draft.info.pop('unlockedResearch',None)
         elif faction!=host.info['army']:
             draft.info.pop('unlockedResearch',None)
-        check(faction!=host.info['enemyArmy'],'Choose a faction other than the enemy.')
         draft.info['army']=faction
         draft.army = Army()
     else:
         for field in ('version', 'gameVersion', 'mods'):
-            check(host.info.get(field)==personal.info.get(field),
+            check(same_setting(field,host.info.get(field),personal.info.get(field)),
                   'Client army has different '+field+'. Check game version and mods.')
-        check(personal.info['army']!=host.info['enemyArmy'], 'Choose an army outside the enemy faction.')
-        for key in (*PERSONAL, *RESOURCES):
+        if rules:
+            check(personal.info['army'] in rules['factions'],'Faction unavailable with host rules.')
+        for key in (*PERSONAL, *resource_keys(rules)):
             draft.info.pop(key, None)
             if key in personal.info:
                 draft.info[key] = personal.info[key]
@@ -180,7 +182,7 @@ def sync_slot(host, folder, backups, *, faction=None, sending=False, rules=None,
         check(local and local.digest==reset_digest and grant is not None,'Draft changed. Reconnect and try again.')
     draft = planning_save(host, None if reset_digest else local, faction, rules)
     if grant is not None and (not local or reset_digest):
-        draft.info.update({k:grant[k] for k in RESOURCES})
+        draft.info.update({k:grant[k] for k in resource_keys(rules)})
     if local:
         saved=replace(local, draft, backups)
     else:

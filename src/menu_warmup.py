@@ -24,9 +24,9 @@ def prepare(kind,root,mods,files,size):
             skin.asset('pages/main/1video_bkg.dds')
             files.names()
         else:
-            from campaign_dialog import flag_background,settings
+            from campaign_dialog import CreationView,settings
             files.initial_settings=settings(files)
-            skin.initial_flags=flag_background(skin,'ger','rus')
+            files.initial_view=CreationView(files)
         return skin
     except Exception:
         skin.close()
@@ -72,12 +72,12 @@ def bind(app,control,kind,invoke):
             return
         mods=None
         if kind=='New campaign':
-            from operation import active_mods
+            from operation import campaign_mods
             profile=app.profile.get() or next(iter(app.profiles),None)
             if not profile:
                 return
             try:
-                mods=active_mods(app.home_path,profile)
+                mods=campaign_mods(app.home_path,profile,app.art_root)
             except (ValueError,OSError):
                 return
         files=app.resources if kind=='Build Army' else None

@@ -2,10 +2,11 @@
 import tkinter as tk
 
 from army_builder import label
+from app_version import APP_TITLE
 from conquest import refs
 from conquest_menu import BG, PANEL, DIM, INK, ACCENT, RULE
 from debrief import review_groups
-from peer_card import KEYS, resource_icon
+from peer_card import resource_icon
 from capacity import display_points
 from peer_profile import display_name
 
@@ -20,25 +21,31 @@ def unit_name(app,key):
 def panel(app,parent,report):
     box=app.frame(parent,PANEL,pad=12,fill='x',pady=app.u(10))
     box.configure(highlightbackground=RULE,highlightthickness=1)
-    head=app.frame(box,fill='x')
-    app.label(head,f'BATTLE {report.number}',17,ACCENT,True,'left')
-    app.label(head,f'{report.survivors} units remaining',14,DIM,side='right')
-    resources=app.frame(box,fill='x',pady=app.u(6))
-    for i,key in enumerate(KEYS):
-        resources.columnconfigure(i,weight=1,uniform='balance')
+    app.label(box,f'BATTLE {report.number}',17,ACCENT,True)
+    summary=app.frame(box,fill='x')
+    summary.columnconfigure(1,weight=1)
+    def section(row,title):
+        heading=tk.Label(summary,text=title,font=app.font(15,True),fg=INK,bg=PANEL,padx=0,pady=0)
+        heading.grid(row=row,column=0,sticky='nw',padx=(0,app.u(17)),pady=app.u(7) if not row else 0)
+        content=tk.Frame(summary,bg=PANEL)
+        content.grid(row=row,column=1,sticky='ew',pady=app.u(7) if not row else 0)
+        return content
+    resources=section(0,'Your gains')
+    for i,key in enumerate(report.gains):
+        resources.columnconfigure(i%4,weight=1,uniform='balance')
         cell=tk.Frame(resources,bg=PANEL)
-        cell.grid(row=0,column=i,sticky='ew')
+        cell.grid(row=i//4,column=i%4,sticky='ew')
         resource_icon(app,cell,key)
         app.label(cell,key.upper(),13,DIM,side='left')
         value=display_points(report.gains[key])
         amount=value if value=='0' or value.startswith('-') else '+'+value
         app.label(cell,' '+amount,16,'#98ce9d' if amount.startswith('+') else INK,True,'left')
-    if not report.changes:
-        app.label(box,'No changes to your units.',14,DIM)
-    for name,change in report.changes:
-        row=app.frame(box,fill='x',pady=app.u(2))
-        app.label(row,change,14,ACCENT if change.startswith('+') else DIM,side='right',wrap=200)
-        app.label(row,unit_name(app,name),14,INK,side='left',wrap=310)
+    items=section(1,'Captured')
+    if report.captures:
+        from ally_roster import CaptureList
+        CaptureList(items,app,report.captures).pack(fill='x')
+    else:
+        app.label(items,'None',14,DIM)
 
 
 def choose(app,army,resolved):
@@ -47,7 +54,7 @@ def choose(app,army,resolved):
     if not groups:
         return []
     win=tk.Toplevel(app,bg=BG)
-    win.title('Joint Command   ·   Assign units')
+    win.title(f'{APP_TITLE}   ·   Assign units')
     win.transient(app)
     win.resizable(False,False)
     from game_backdrop import decorate

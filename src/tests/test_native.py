@@ -63,6 +63,22 @@ class BridgeTests(TestCase):
             with self.assertRaises(ValueError):
                 bridge.payload(self.save.path,self.save.digest,(0,)*5,invalid,5,123)
 
+    def test_manual_invites_keep_unit_assignments_and_reset_per_lobby(self):
+        steam=76561197960265738
+        for enabled in (True, False, True):
+            request=bridge.Launch(self.save,self.meta,'Round',False,'Guest',steam,auto_invite=enabled)
+            try:
+                request.update(self.win,self.menu)
+                fields=bridge.REQUEST.unpack_from(self.memory,32)
+                self.assertEqual(fields[5:11],(3,2,1,0,0,0))
+                self.assertEqual(fields[-1].rstrip(b'\0'),b'Guest')
+                self.assertEqual(struct.unpack_from('<Q',self.memory,848)[0],steam if enabled else 0)
+                self.status(5)
+                self.memory[4096+413]=2
+                self.assertEqual(request.observations()[413],2)
+            finally:
+                request.close()
+
     def test_direct_launch_and_return(self):
         req=self.launch()
         req.invitee=76561197960265738
@@ -123,6 +139,42 @@ class BridgeTests(TestCase):
             other.update(self.win,self.menu)
         other.close()
         self.assertGreater(struct.unpack_from('<Q',self.memory,40)[0],0)
+
+    def test_open_next_battle_reuses_minimized_game_and_loads_new_save(self):
+        import goh_window
+        game=[(11,self.pid,0,0,0,0)]
+        with patch.object(goh_window,'game_windows',return_value=game), \
+                patch.object(goh_window,'minimized',return_value=True), \
+                patch.object(goh_window,'show_window') as restore, \
+                patch.object(goh_window,'activate') as activate, \
+                patch('subprocess.Popen') as steam,patch('os.startfile') as uri:
+            tickets=set()
+            for day in (1,2):
+                goh_window.launch_game()
+                req=bridge.Launch(self.save,self.meta,str(day),False,'Guest')
+                self.addCleanup(req.close)
+                req.update(goh_window.game_windows,self.menu)
+                self.assertEqual(req.pid,self.pid)
+                self.assertEqual(req.next_battle,day)
+                self.assertNotIn(req.ticket,tickets)
+                tickets.add(req.ticket)
+                data=bridge.REQUEST.unpack_from(self.memory,32)
+                self.assertEqual(data[4],self.save.digest.encode())
+                self.assertEqual(data[5],3)
+                self.status(5)
+                slot=self.save.path
+                info=dict(self.save.info,playedGames=str(day))
+                self.save.write(slot.parent.parent,slot.stem,info,self.save.army).replace(slot)
+                self.save=Save(slot)
+                self.assertTrue(req.finish(self.save))
+                self.status(10)
+                req.next_check=0
+                self.assertEqual(req.update(goh_window.game_windows,self.menu)[0],10)
+                self.assertTrue(req.done)
+            self.assertEqual(restore.call_count,2)
+            self.assertEqual(activate.call_count,2)
+            steam.assert_not_called()
+            uri.assert_not_called()
 
     def test_menu_profile_and_sandbox(self):
         with self.assertRaisesRegex(ValueError,'More than one'):
@@ -192,6 +244,19 @@ class BridgeTests(TestCase):
             evidence=controllers(trophy(),req.observations())
             self.assertEqual(ownership(dict(meta,controllers=evidence),trophy()),[n,n])
             req.close()
+            manual=bridge.Launch(save,meta,'Round',allies=seats[:n],auto_invite=False,auto_map=False)
+            try:
+                manual.update(self.win,self.menu)
+                self.assertEqual(manual.flags,11|bridge.MANUAL_MAP)
+                self.assertEqual(struct.unpack_from('<QI',self.memory,848),(0,n-1))
+                for i,(name,_) in enumerate(seats[1:n]):
+                    record=bridge.EXTRA.unpack_from(self.memory,864+i*288)
+                    self.assertEqual(record[:5],(2,1,0,0,0))
+                    self.assertEqual(record[5].rstrip(b'\0'),name.encode())
+                    self.assertEqual(record[6],0)
+                self.status(5)
+            finally:
+                manual.close()
             for wrong in ([('Red',0)]*n,[(s[0],seats[0][1]) for s in seats[:n]]):
                 fallback=bridge.Launch(save,meta,'Round',allies=wrong)
                 self.assertEqual(fallback.flags,1)

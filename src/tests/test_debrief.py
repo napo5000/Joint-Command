@@ -6,7 +6,7 @@ from unittest import TestCase
 import test_conquest
 from conquest import Army, Save, join, split, ownership, read_state, RESOURCES
 import debrief
-from slots import atomic_json, prepare_slot
+from slots import active, atomic_json, prepare_slot, resolve_campaign
 from ui_sandbox import live_copy, export_test
 
 
@@ -35,6 +35,26 @@ class BattleTests(TestCase):
         self.battle=Save(self.joint)
         self.battle.info['playedGames']='1'
         self.meta=read_state(self.state,self.battle)
+
+    def test_mod_survivor_tags_rank_and_score_follow_the_correct_scout(self):
+        from conquest import refs
+        battle=self.battle
+        # Both players started with the same scout name, MID and entity ID.
+        scout=next(iter(refs(battle.army.rows[3][2])))
+        for i,part in enumerate(battle.army.parts):
+            if scout not in refs(part):
+                continue
+            if part.startswith('{Tags '):
+                battle.army.parts[i]=part.replace('{Tags ','{Tags "mir_evacuated" ',1)
+            if part.startswith('{Human '):
+                battle.army.parts[i]=part[:-1]+' {Extender "vitality" {Veterancy 3}} {Score 12.5}}'
+        battle.army.rows.reverse()
+        self.assertEqual(ownership(self.meta,battle.army),[1,1,0,0])
+        host,guest=map(Save,split(battle,self.state,self.root,[]))
+        for field in ('"mir_evacuated"','{Veterancy 3}','{Score 12.5}'):
+            self.assertNotIn(field,host.army.text())
+            self.assertIn(field,guest.army.text())
+        self.assertNotIn('jc_n',guest.army.text())
 
     def test_native_marks_and_personal_totals(self):
         s=self.battle
@@ -115,6 +135,68 @@ class BattleTests(TestCase):
         before=[('squad',1,' 0x8000 0x8001')]
         self.host.army.rows=[('squad',1,' 0x8000 0xffffffff')]
         self.assertEqual(debrief.report(self.host.info,before,self.host).changes,(('squad','2 → 1 members'),))
+
+    def test_missed_lobby_recovers_real_test_slot_with_casualties_and_new_ids(self):
+        local=prepare_slot(self.host,self.joint)
+        (self.root/'profiles/123/campaign').mkdir(parents=True)
+        exported=export_test(self.root,'123',local)
+        name=exported.info['name'].strip('"')
+        survivors=exported.army.subset([None,None,None,2])
+        from conquest import refs
+        unit=next(iter(refs(survivors.rows[0][2])))
+        survivors=Army(survivors.text().replace(unit,'0xbb09'))
+        info=dict(exported.info,playedGames='1',seed='3819277253',
+                  mapPoints='{\r\n {name test} {risk low} {reward ammo} {ownerTeam b}\r\n}')
+        exported.write(self.root,name,info,survivors).replace(exported.path)
+        before=exported.path.read_bytes()
+        actual=live_copy(exported,self.state,local)
+        self.assertEqual(actual.path,exported.path)
+        self.assertEqual(exported.path.read_bytes(),before)
+        self.assertEqual(json.loads(self.state.read_bytes())['lobby_seed'],info['seed'])
+        result=Save(local.path)
+        self.assertEqual(ownership(read_state(self.state,result),result.army),[1])
+        paths=split(result,self.state,self.root,[])
+        self.assertTrue(all(Save(p).info['seed']==self.host.info['seed'] for p in paths))
+
+    def test_restarted_host_can_identify_next_day_before_observing_the_lobby(self):
+        local=prepare_slot(self.host,self.joint)
+        info=dict(local.info,playedGames='1',seed='3214500000')
+        folder=self.root/'result'
+        folder.mkdir()
+        local.write(folder,'Host',info,local.army).replace(local.path)
+        result,found=resolve_campaign(self.host,local.path,self.root)
+        self.assertEqual(found,self.state)
+        self.assertEqual(json.loads(found.read_bytes())['lobby_seed'],info['seed'])
+        self.assertEqual(active(result,self.root),found)
+
+    def test_missed_lobby_never_adopts_an_unproven_result(self):
+        from copy import deepcopy
+        from joint_orders import clear
+        local=prepare_slot(self.host,self.joint)
+        original=self.state.read_bytes()
+        local.info.update(playedGames='1',seed='200')
+        for bad in ('untagged','foreign','duplicate','different_map','wrong_slot','day','overflow','mods'):
+            with self.subTest(bad=bad):
+                save=deepcopy(local)
+                if bad=='untagged':
+                    clear(save.army)
+                if bad=='foreign':
+                    save.army=Army(save.army.text().replace(self.meta['native'],'123412341234',1))
+                if bad=='duplicate':
+                    save.army.parts.append(next(p for p in save.army.parts if p.startswith('{Tags "jc_')))
+                if bad=='different_map':
+                    save.info['mapPoints']='{{name elsewhere}}'
+                if bad=='wrong_slot':
+                    save.path=self.guest.path
+                if bad=='day':
+                    save.info['playedGames']='2'
+                if bad=='overflow':
+                    save.info['seed']='4294967296'
+                if bad=='mods':
+                    save.info['mods']='"wrong:0"'
+                with self.assertRaises(ValueError):
+                    read_state(self.state,save)
+                self.assertEqual(self.state.read_bytes(),original)
 
     def test_sandbox_import_verifies_lobby_and_never_replaces_export(self):
         prepare_slot(self.host,self.joint)

@@ -64,6 +64,17 @@ class ClientTests(unittest.TestCase):
             self.assertIsNone(app.host_confirmed)
             self.assertEqual(Save(original.path).digest,original.digest)
 
+    def test_ally_can_build_and_resume_the_same_nation_as_the_ai(self):
+        host=unpack(campaign(self.host))
+        nation=host.info['enemyArmy']
+        rules={'factions':{nation:{}},'economy':{'start':{}}}
+        player=sync_slot(host,self.folder,self.backups,faction=nation,rules=rules)
+        self.assertEqual(player.info['army'],nation)
+        host.info['playedGames']='1'
+        resumed=sync_slot(host,self.folder,self.backups,rules=rules)
+        self.assertEqual(resumed.info['army'],nation)
+        self.assertEqual(resumed.info['playedGames'],'1')
+
     def test_new_faction_and_resync(self):
         host=unpack(campaign(self.host))
         host.info.update(playedGames='12',seed='999',region='west')

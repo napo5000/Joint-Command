@@ -35,13 +35,17 @@ class CampaignTests(TestCase):
         from operation import settings
         browser=m.Resources(m.game_root(),None,menu='load')
         self.addCleanup(browser.close)
-        self.assertFalse(browser.files)
-        self.assertFalse(browser.archives)
+        self.assertIn('layout/views/menupopupdialogview.xml',browser.files)
+        self.assertTrue(all(k.startswith('layout/') for k in browser.files))
+        self.assertEqual({p.name for p in browser.archives},{'interface.pak'})
         setup=m.Resources(m.game_root(),None,menu='create')
         self.addCleanup(setup.close)
         self.assertEqual(settings(setup),settings(self.files))
         self.assertFalse(any(path.name=='scene.pak' for path in setup.archives))
-        self.assertTrue(all(name in self.files.files for name in setup.files))
+        self.assertEqual(set(setup.files)-set(self.files.files),set())
+        for files in (browser,setup,self.files):
+            self.assertIn('layout/views/dynamiccampaigncreate.xml',files.files)
+            self.assertIn('layout/views/dynamiccampaignoverview.xml',files.files)
 
     def app(self):
         app=m.Manager()
@@ -97,6 +101,8 @@ class CampaignTests(TestCase):
         self.assertIs(dialog.winfo_toplevel(),app)
         self.assertIsNone(dialog.files.mods)
         self.assertEqual(len(dialog.sizes),4)
+        self.assertNotIn('mission',dialog.actions)
+        self.assertNotIn(('size','Unlimited'),dialog.actions)
         self.assertNotIn('preset',dialog.actions)
         dialog.actions['region','west'][-1]()
         self.assertEqual(dialog.enemies,['usa'])
