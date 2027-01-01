@@ -8,7 +8,7 @@ import json
 from decimal import Decimal
 
 from conquest import Army, Save, PERSONAL, resource_keys, check, same_setting
-from capacity import COMMANDERS, commander_count, guest_share, reserved
+from capacity import COMMANDERS, commander_count, resource_share, reserved
 from slots import replace, atomic_json
 
 
@@ -58,7 +58,18 @@ def initial_grant(host, out, starting=None, commanders=COMMANDERS, *, rules=None
     balances=starting or host.info
     resources=resource_keys(rules)
     check(all(k in balances for k in resources),'Missing mod resource balance. Check this campaign and mod order.')
-    grant={k:format(guest_share(balances[k],commanders).normalize(),'f') for k in resources}
+    grant={}
+    credit={}
+    for k in resources:
+        amount=Decimal(str(balances[k]))
+        share=resource_share(amount,commanders)
+        grant[k]=format(share,'f')
+        # Record the difference once, before the host makes any purchases.
+        extra=share*commanders-amount
+        if extra:
+            credit[k]=format(extra,'f')
+    if credit:
+        grant['_rounding']=credit
     if commanders!=COMMANDERS:
         grant['commanders']=commanders
     atomic_json(_share_path(host,out,host.path.parent),grant)
@@ -93,7 +104,7 @@ def host_budget(source,grant,out):
     draft=copy(source)
     draft.info=source.info.copy()
     for k,v in reserved(grant).items():
-        draft.info[k]=format(Decimal(source.info[k])-v,'f')
+        draft.info[k]=format((Decimal(source.info[k])-v).normalize(),'f')
     path=_existing_draft(source,out)
     if path:
         data=json.loads(path.read_text(encoding='utf8'))

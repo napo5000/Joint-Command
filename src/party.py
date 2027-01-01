@@ -454,7 +454,7 @@ def host_event(app,m,out,compatible,army_id):
         s.balances=peer_card.amounts(m.get('values'),app.rules)
         s.stages=ally_roster.decode(m.get('stages')) or ()
         s.unlocked=ally_roster.decode_unlocks(m.get('unlocked'))
-        if m.get('status') in ('Building army','Connected','Choosing faction'):
+        if m.get('status') in ('Building army','Connected','Choosing faction','Check GoH mods'):
             s.status=m['status']
         return
     elif k in ('share_squad','share_reply'):

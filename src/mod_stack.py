@@ -1,4 +1,4 @@
-"""Translate GOH's profile activation list to its highest-priority-first save list."""
+"""Translate GoH activation order to Joint Command's highest-priority-first order."""
 from pathlib import PureWindowsPath
 import re
 
@@ -24,8 +24,8 @@ def entries(raw):
 
 
 def save_stack(active):
-    # options.set uses Workshop update timestamps. GOH's campaign status
-    # records :0 and serializes the last mounted layer first.
+    # Our campaigns and catalogs store the last mounted layer first. GoH
+    # can write activation order instead when it creates the co-op lobby.
     return '\r\n\t\t'.join(f'"{name}:0"' for name in reversed(entries(active))) or None
 
 

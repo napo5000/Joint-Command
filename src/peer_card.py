@@ -50,6 +50,8 @@ def status(app):
         return 'Battle saved'
     if app.round_id:
         return 'Co-op ready'
+    if getattr(app,'mod_warning',''):
+        return 'Check GoH mods'
     if app.planner:
         return 'Building army'
     if (app.host_confirmed if app.role=='host' else app.sent):

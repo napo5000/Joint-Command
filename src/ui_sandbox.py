@@ -11,7 +11,7 @@ import tkinter as tk
 from detection import GameState,game_state
 from app_version import APP_TITLE
 from conquest import Army, Save, read_state
-from slots import atomic_json, confirm_result, fingerprint, lobby_copy
+from slots import atomic_json, confirm_result, fingerprint, lobby_copy, remember_lobby
 import os
 from lobby_overlay import lobby_status
 from conquest_menu import BG,PANEL,INK,DIM,GOLD,RULE
@@ -111,11 +111,14 @@ def live_copy(exported,state,local):
     if live.info['playedGames']==meta['shared']['playedGames']:
         if not lobby_copy(mapped,state,meta):
             raise ValueError('The GOH test save no longer matches the sandbox armies.')
-        if live.info['seed']!=meta['shared']['seed'] and meta.get('lobby_seed')!=live.info['seed']:
-            meta['lobby_seed']=live.info['seed']
-            atomic_json(state,meta)
+        remember_lobby(live,state,meta)
         return None
     confirm_result(mapped,state,source=live)
+    # The temporary copy below is outside the verified profile. Carry the
+    # original campaign order forward after validating GoH's actual result.
+    mods=meta.get('battle_mods',meta['shared'].get('mods'))
+    if mods:
+        mapped.info['mods']=mods
     with TemporaryDirectory(dir=local.path.parent) as tmp:
         path=mapped.write(Path(tmp),meta['name'],mapped.info,mapped.army)
         read_state(state,Save(path))

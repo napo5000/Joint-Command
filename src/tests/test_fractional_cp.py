@@ -72,7 +72,7 @@ class FractionalCPTests(TestCase):
         self.rules['host_cp'] = {'a':{'saved':1.225}}
         validate_pair(self.roster('saved'),self.roster(),self.rules)
 
-    def test_linked_delivery_and_deployment_are_atomic(self):
+    def test_linked_deployment_and_single_row_delivery_charge_exact_costs(self):
         fixture = test_squad_share.SquadTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
@@ -80,20 +80,31 @@ class FractionalCPTests(TestCase):
         src,dst = a.planner.model,b.planner.model
         fixture.rules['captures'] = {'t3476_40':dict(cp=0.1),'crew':dict(cp=0.2)}
         src.draft.army = src.army.combine(trophy())
-        for total in (12.2999,12.3):
+        # A linked pair still deploys together inside one army.
+        src.units.update(fixture.rules['captures'])
+        src.economy['caps'][0] = 10.2999
+        with self.assertRaisesRegex(ValueError,'Stage CP'):
+            src.move(4,1)
+        self.assertEqual([r[1] for r in src.army.rows[-2:]],[0,0])
+        src.economy['caps'][0] = 10.3
+        src.move(5,1)
+        self.assertEqual(src.used(1),Decimal('10.3'))
+        # A transfer dismounts the crew and only charges for the vehicle.
+        for total in (12.0999,12.1):
             dst.economy['total'] = total
             send(a,a.planner,4,fixture.out)
             event(b,a.net.out.get_nowait(),fixture.out)
             event(a,b.net.out.get_nowait(),fixture.out)
-            if total < 12.3:
+            if total < 12.1:
                 self.assertIn('Not enough army CP',a.planner.notice)
                 self.assertEqual(len(dst.army.rows),4)
-        self.assertEqual(dst.used(),Decimal('12.3'))
-        dst.economy['caps'][0] = 10.2999
+        self.assertEqual(dst.used(),Decimal('12.1'))
+        self.assertEqual(src.used(1),Decimal('10.2'))
+        dst.economy['caps'][0] = 10.0999
         with self.assertRaisesRegex(ValueError,'Stage CP'):
             dst.move(4,1)
-        self.assertEqual([r[1] for r in dst.army.rows[-2:]],[0,0])
-        dst.economy['caps'][0] = 10.3
-        dst.move(5,1)
+        self.assertEqual(dst.army.rows[-1][1],0)
+        dst.economy['caps'][0] = 10.1
+        dst.move(4,1)
         dst.validate()
-        self.assertEqual(dst.used(1),Decimal('10.3'))
+        self.assertEqual(dst.used(1),Decimal('10.1'))

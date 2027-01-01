@@ -29,7 +29,7 @@ class OnlineTests(TestCase):
         self.host_save=Save(fixture.host.write(self.root,'Host',fixture.host.info,fixture.host.army))
         self.grant=initial_grant(self.host_save,self.out)
         draft=sync_slot(self.host_save,self.folder,self.out/'Client backups',faction='eng',grant=self.grant)
-        self.assertEqual([draft.info[k] for k in RESOURCES],['95.125','350','3.5','0.5'])
+        self.assertEqual([draft.info[k] for k in RESOURCES],['96','350','4','1'])
         draft.army=fixture.guest.army
         draft.info.update(mp='70.125',ap='343',rp='2.5')
         self.guest_save=replace(draft,draft,self.out/'Client backups')
@@ -262,7 +262,7 @@ class OnlineTests(TestCase):
     def finish(self):
         self.prepare()
         combined=Save(self.host_save.path)
-        self.assertEqual([combined.info[k] for k in RESOURCES],['165.250','693','6.0','1.0'])
+        self.assertEqual([combined.info[k] for k in RESOURCES],['166.125','693','6.5','2'])
         result=dict(combined.info,playedGames='1',mp='176.75',ap='696',rp='7',sp='4')
         saved=combined.write(self.folder,'Host',result,combined.army)
         saved.replace(self.host_save.path)
@@ -274,18 +274,90 @@ class OnlineTests(TestCase):
         self.finish()
         self.pipe(self.guest,self.host)
         h,g=self.host.local,self.guest.local
-        self.assertEqual([h.info[k] for k in RESOURCES],['100.875','351.5','4','2'])
-        self.assertEqual([g.info[k] for k in RESOURCES],['75.875','344.5','3','2'])
+        self.assertEqual([h.info[k] for k in RESOURCES],['102','352','5','2'])
+        self.assertEqual([g.info[k] for k in RESOURCES],['76.125','345','3.5','2'])
         self.assertIsNone(initial_grant(h,self.out))
         # Spend from P1 only, then award 1 MP. No second split of either balance.
         h.info['mp']='70.875'
         joint=join(h,g,self.out,grant=initial_grant(h,self.out))
         battle=Save(joint)
-        battle.info.update(playedGames='2',mp='147.75')
+        battle.info.update(playedGames='2',mp='148')
         a,b=map(Save,split(battle,joint.with_name('commanders.json'),self.out,[]))
-        self.assertEqual((a.info['mp'],b.info['mp']),('71.375','76.375'))
-        for k in RESOURCES:
+        self.assertEqual((a.info['mp'],b.info['mp']),('71.875','77.125'))
+        for k in ('ap','rp','sp'):
             self.assertEqual(Decimal(a.info[k])+Decimal(b.info[k]),Decimal(battle.info[k]))
+
+    def extra_guest_mod(self):
+        self.enterContext(patch.object(m,'HOME',self.root))
+        self.guest.profile=Mock()
+        self.guest.profile.get.return_value='1'
+        self.guest.art_root=self.root/'common/Game'
+        options=self.root/'profiles/1/options.set'
+        options.parent.mkdir(parents=True)
+        options.write_text('{mods "JointCommand:0"}')
+        return options
+
+    def test_next_round_mod_warning_allows_edit_and_holds_ready_until_corrected(self):
+        from army_builder import Builder
+        host,guest=self.host,self.guest
+        self.finish()
+        options=self.extra_guest_mod()
+        self.assertEqual(self.pipe(guest,host)['kind'],'received')
+        self.assertEqual(self.pipe(host,guest)['kind'],'army')
+        self.assertIn('disable only JointCommand',guest.mod_warning)
+        self.assertEqual(m.peer_card.status(guest),'Check GoH mods')
+        self.assertEqual(guest.local.info['playedGames'],'1')
+        self.assertEqual(guest.report.number,1)
+        before=guest.local.digest
+        rules=dict(guest.rules,ammo={},factions={key:dict(side,tech={},skipped=[])
+                                                for key,side in guest.rules['factions'].items()})
+        editor=Mock(testing=False,saved_version=0,rules_id=guest.rules_id,model=Builder(guest.local,rules))
+        with patch.object(m,'Planner',return_value=editor):
+            guest.open_planner()
+        self.assertEqual(self.pipe(guest,host)['kind'],'editing')
+        scout=next(i for i,row in enumerate(editor.model.army.rows) if row[0]=='scout')
+        editor.model.move(scout,0)
+        guest.finish_planning(editor,True)
+        revised=Save(self.guest_save.path)
+        self.assertNotEqual(revised.digest,before)
+        self.assertEqual(revised.army.rows[scout][1],0)
+        self.assertEqual(guest.ready_digest,revised.digest)
+        self.assertFalse(guest.sent)
+        guest.auto_sync(10)
+        self.assertTrue(guest.net.out.empty())
+        self.assertIsNone(host.other)
+        options.write_text('{mods}')
+        guest.auto_sync(13)
+        self.assertFalse(guest.mod_warning)
+        self.assertTrue(guest.sent)
+        self.assertEqual(self.pipe(guest,host)['revision'],revised.digest)
+        self.assertEqual(self.pipe(host,guest)['kind'],'synced')
+        self.assertEqual(m.peer_card.status(guest),'Ready')
+        guest.auto_sync(17)
+        self.assertTrue(guest.net.out.empty())
+
+    def test_recovery_delivers_pending_result_despite_changed_guest_mod_selection(self):
+        self.finish()
+        # Recreate a disconnect just before applying the result on the guest.
+        original=self.out/'Client backups'/(self.guest_save.digest+'.sav')
+        self.guest_save.path.write_bytes(original.read_bytes())
+        self.host=self.peer('host',Save(self.host_save.path))
+        self.guest=self.peer('guest',None)
+        self.extra_guest_mod()
+        self.connect()
+        self.guest.auto_sync(1)
+        self.guest.auto_sync(3)
+        self.assertEqual(self.pipe(self.guest,self.host)['kind'],'army')
+        self.assertEqual(self.pipe(self.host,self.guest)['kind'],'synced')
+        self.assertEqual(self.pipe(self.host,self.guest)['kind'],'result')
+        self.assertEqual(self.pipe(self.guest,self.host)['kind'],'received')
+        self.assertIsNone(self.host.waiting)
+        self.assertEqual(self.pipe(self.host,self.guest)['kind'],'army')
+        self.assertEqual(self.guest.local.info['playedGames'],'1')
+        self.assertEqual(self.guest.local.info['mp'],'76.125')
+        self.assertIn('disable only JointCommand',self.guest.mod_warning)
+        self.assertFalse(self.guest.sent)
+        self.assertTrue(self.guest.net.out.empty())
 
     def test_two_consecutive_rounds_over_local_connection(self):
         # Exercise the manager with the real session, saves and delivery receipts.
@@ -327,7 +399,7 @@ class OnlineTests(TestCase):
             receive(guest,'result')
             receive(host,'received')
             self.assertIsNone(host.waiting)
-            for peer,side,base in ((host,'usa','95.125'),(guest,'eng','70.125')):
+            for peer,side,base in ((host,'usa','96'),(guest,'eng','70.125')):
                 saved=Save(peer.local.path)
                 self.assertEqual(saved.info['army'],side)
                 self.assertEqual(saved.info['playedGames'],str(day))
@@ -382,7 +454,7 @@ class OnlineTests(TestCase):
         host.auto_sync(20)
         host.auto_sync(23)
         for player in host,self.guest:
-            self.assertEqual(player.report.gains,dict(mp='5.75',ap='1.5',rp='0.5',sp='1.5'))
+            self.assertEqual(player.report.gains,dict(mp='6',ap='2',rp='1',sp='1'))
             self.assertEqual(player.balances['mp'],player.local.info['mp'])
             self.assertFalse(player.round_id)
         self.assertTrue(host.net.out.empty())
@@ -565,6 +637,18 @@ class OnlineTests(TestCase):
         self.pipe(self.guest,self.host)
         self.assertEqual(self.guest.local.info['playedGames'],'1')
         self.assertIsNone(self.host.waiting)
+
+    def test_mod_change_after_ready_stops_prepare_before_swap(self):
+        host,guest=self.host,self.guest
+        host.prepare()
+        with patch.object(guest,'check_game_mods',side_effect=m.ModMismatch('Apply the correct order.')):
+            self.pipe(host,guest)
+        self.assertFalse(guest.sent)
+        self.assertTrue(guest.mod_warning)
+        self.assertEqual(self.pipe(guest,host)['kind'],'declined')
+        self.assertIsNone(host.preparing)
+        self.assertIsNone(active(host.local,self.out))
+        self.assertEqual(Save(self.host_save.path).digest,self.host_save.digest)
 
     def test_edit_crossing_prepare_aborts_before_host_swap(self):
         self.host.prepare()

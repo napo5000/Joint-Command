@@ -138,8 +138,9 @@ def draw(app,root):
         app.invite_notice=app.label(invitation,'Send the same code privately to all allies.',
                                     14,DIM,side='left',wrap=436)
     actions=app.frame(root,fill='x')
-    if app.error or app.transfer.warning:
-        app.label(root,app.error or app.transfer.warning,15,GOLD,True,wrap=580,pady=app.u(5))
+    warning=app.error or app.transfer.warning or getattr(app,'mod_warning','')
+    if warning:
+        app.label(root,warning,15,GOLD,True,wrap=580,pady=app.u(5))
     app.party_seats=Seats(app,root)
     app.party_seats.refresh()
     if app.preparing:

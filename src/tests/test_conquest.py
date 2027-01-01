@@ -54,7 +54,7 @@ class TestCommand(TestCase):
         self.assertEqual([r[0] for r in a.army.rows],['usa_tank','capture','reserve','plane'])
         self.assertEqual([r[0] for r in b.army.rows],['eng_tank','scout','reserve','plane'])
         self.assertEqual((a.info['rp'],b.info['rp'],a.info['ap'],b.info['ap']),('8','3','750','250'))
-        self.assertEqual((a.info['mp'],b.info['mp']),('240.5','240.5'))
+        self.assertEqual((a.info['mp'],b.info['mp']),('241.25','241.25'))
         for saved,old in [(a,self.host),(b,self.guest)]:
             self.assertEqual(saved.info['unlockedResearch'],old.info['unlockedResearch'])
             self.assertEqual(saved.info['army'],old.info['army'])

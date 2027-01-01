@@ -31,7 +31,7 @@ from client import campaign_size,client_name
 import ally_roster
 import menu_warmup
 from catalog import Resources, catalog, digest
-from operation import check_mods
+from operation import check_mods, ModMismatch
 from planner import Planner
 from slots import prepare_slot, publish_new, active, restore, fingerprint, complete_return, reconcile, verify_prepared, atomic_json, resolve_campaign, confirm_result
 from capacity import online_rules, validate_pair, host_warning
@@ -147,6 +147,8 @@ class Manager(tk.Tk):
     host_cp=None
     next_prepare=0
     planning_warning=''
+    mod_warning=''
+    next_mod_check=0
     merged_until=0
     reload_pending=None
     prepared_army=None
@@ -512,8 +514,9 @@ class Manager(tk.Tk):
             self.label(box,self.setup_notice,14,GOLD,wrap=545,pady=self.u(5))
         if self.role=='host' and self.net.connected and self.planning_warning and not (self.round_id or self.waiting or self.returned):
             metric('Cannot merge',self.planning_warning,GOLD)
-        if self.error or self.transfer.warning:
-            self.label(root,self.error or self.transfer.warning,15,GOLD,True,wrap=580,pady=self.u(5))
+        warning=self.error or self.transfer.warning or self.mod_warning
+        if warning:
+            self.label(root,warning,15,GOLD,True,wrap=580,pady=self.u(5))
         row=self.frame(actions,fill='x')
         if not locked and not self.managed:
             tk.Frame(row,bg=BG,width=1,height=self.u(38)).pack(side='left')
@@ -630,10 +633,24 @@ class Manager(tk.Tk):
 
     faction_labels=NAMES
 
-    def check_game_mods(self,save):
+    def check_game_mods(self,save,*,prepared=False):
         profile=self.__dict__.get('profile')
         if profile is not None:
-            check_mods(HOME,profile.get(),save.info.get('mods'),self.art_root)
+            # On Continue the live slot may already be in GoH's lobby order.
+            # Check the profile against the original campaign, then verify the slot separately.
+            info=json.loads(self.reload_pending[0].read_text('utf8'))['shared'] if prepared else save.info
+            check_mods(HOME,profile.get(),info.get('mods'),self.art_root)
+
+    def check_guest_mods(self,host):
+        # The roster and report are safe to open once the installed catalog
+        # matches. The active GoH selection matters when deploying that roster.
+        try:
+            self.check_game_mods(host)
+        except ModMismatch as exc:
+            self.mod_warning=str(exc)
+        else:
+            self.mod_warning=''
+        return not self.mod_warning
 
     def load_rules(self,save):
         online='seed' in save.info
@@ -684,6 +701,7 @@ class Manager(tk.Tk):
         self.faction.set(next(iter(self.factions)))
 
     def reset_party(self):
+        self.mod_warning=''
         self.seat=0
         self.party_size=2
         self.party_key=None
@@ -1020,7 +1038,7 @@ class Manager(tk.Tk):
         self.watch_key=ready_key
         self.sync_due=None
         self.next_scan=0
-        if self.error and not self.local:
+        if self.mod_warning or (self.error and not self.local):
             self.render()
         elif not editor.testing:
             self.refresh_army()
@@ -1097,6 +1115,18 @@ class Manager(tk.Tk):
     def auto_sync(self,now):
         if self.planner or self.preparing:
             return
+        if self.mod_warning and self.role=='guest' and self.net.connected and self.other:
+            if now<self.next_mod_check:
+                return
+            self.next_mod_check=now+2
+            before=self.mod_warning
+            self.check_guest_mods(self.other)
+            if self.mod_warning!=before:
+                self.render()
+            if self.mod_warning:
+                return
+            if self.ready_digest and not self.sent:
+                self.sync_due=now
         # Watch only the selected planning slot. Combined battle saves belong to recovery.
         if (not self.net.connected or self.round_id or self.returned
                 or self.waiting or self.role=='guest' and not self.other or now<self.next_scan):
@@ -1168,6 +1198,12 @@ class Manager(tk.Tk):
             self.note='Campaign shared. Waiting for your ally’s army.'
         else:
             # Construct the outgoing roster without rewriting the game's planning slot.
+            if not self.recovery and not self.check_guest_mods(self.other):
+                self.sent=False
+                self.syncing=0
+                if not self.planner:
+                    self.render()
+                return
             if (self.local.path!=client_path(self.other,self.client_folder())
                     or self.local.info['seed']!=self.other.info['seed']
                     or self.local.info['name'].strip('"').lower()!=self.local.path.stem.lower()):
@@ -1427,7 +1463,7 @@ class Manager(tk.Tk):
     def begin_launch(self,name,exported=None):
         request=None
         if name and self.reload_pending and not exported:
-            self.check_game_mods(self.local)
+            self.check_game_mods(self.local,prepared=True)
         if name and self.reload_pending and self.net.connected and self.native_enabled is True:
             state,_,_=self.reload_pending
             if not verify_prepared(Save(self.local.path),state):
@@ -1739,7 +1775,7 @@ class Manager(tk.Tk):
                 if (stages:=ally_roster.decode(m.get('stages'))) is not None:
                     self.remote_stages=stages
                     self.remote_unlocks=ally_roster.decode_unlocks(m.get('unlocked'))
-                if m.get('status') in ('Ready','Building army','Connected','Choosing faction'):
+                if m.get('status') in ('Ready','Building army','Connected','Choosing faction','Check GoH mods'):
                     self.remote_status=m['status']
                 peer_card.refresh(self)
             return
@@ -1773,12 +1809,16 @@ class Manager(tk.Tk):
             # different draft even if it happens to contain the same unit types.
             if (self.sent and self.local and not (self.planner or self.round_id or self.preparing or self.recovery)
                     and m.get('snapshot')==self.snapshot and m.get('revision')==self.revision==self.local.digest
-                    and self.local.path.is_file() and fingerprint(self.local.path)==self.revision):
+                    and self.local.path.is_file() and fingerprint(self.local.path)==self.revision
+                    and self.check_guest_mods(self.other)):
                 self.receive_preview(m)
                 self.preparing=m['token']
                 self.syncing=0
                 self.net.out.put_nowait(dict(kind='accepted',token=self.preparing,revision=self.revision))
             else:
+                if self.mod_warning:
+                    self.sent=False
+                    self.syncing=0
                 self.net.out.put_nowait(dict(kind='declined',token=m['token']))
         elif k in ('accepted','declined') and self.role=='host':
             if not self.preparing or self.preparing!=m.get('token'):
@@ -1832,6 +1872,7 @@ class Manager(tk.Tk):
             self.note='Internet relay unavailable. Retrying… '+m['reason']
             self.error=self.note
         elif k=='lost':
+            self.mod_warning=''
             joining=self.__dict__.get('connecting',False)
             if self.role=='guest' and self.party_size>2:
                 self.reset_party()
@@ -1880,11 +1921,12 @@ class Manager(tk.Tk):
                 self.grant=m.get('grant')
                 self.reset_digest=None
                 self.sent=False
-                if not self.recovery:
-                    self.check_game_mods(ally)
+                self.mod_warning=''
                 self.load_rules(ally)
                 if self.rules_id!=digest(m.get('catalog')):
                     raise ValueError('Campaign rules differ. Match the GoH version, mod updates and load order on every PC, then reconnect.')
+                if not self.recovery:
+                    self.check_guest_mods(ally)
                 self.rules=m['catalog']
                 self.set_factions(ally)
                 self.syncing=0

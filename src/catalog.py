@@ -194,6 +194,8 @@ class Resources:
 
     @staticmethod
     def preview_asset(key):
+        if key.startswith('properties/') and key.endswith('.ext'):
+            return True  # Vehicle inventory sizes can override properties.pak.
         if key.startswith('properties/human/'):
             return key.endswith(('.ext','.inc'))
         return (key.endswith(('.mdl','.ply','.mtl','.def','.dds','.tga','.inc','.ext')) and
@@ -363,9 +365,12 @@ def economy(data):
     special=limit(settings.get('specialcp','0'),'SpecialCP')
     # SellFactor is either a single MP factor or an MP/SP/AP/RP vector.
     sell=number(next(values(settings.get('sellfactor','')),''), 'SellFactor')
+    captured=settings.get('scavengedvehiclesellfactor')
+    scavenged_sell=(number(next(values(captured),''),'ScavengedVehicleSellFactor')
+                    if captured is not None else sell)
     human=fields(settings.get('resupplycost','')).get('human','')
     weight=re.fullmatch(r'([\d.]+)\s+AP',fields(human).get('weight',''),re.I)
-    return dict(start=balances,caps=caps,total=total,special=special,sell=sell,
+    return dict(start=balances,caps=caps,total=total,special=special,sell=sell,scavenged_sell=scavenged_sell,
                 ammo_rate=weight[1] if weight else None)
 
 

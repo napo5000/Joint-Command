@@ -66,7 +66,7 @@ class BattleTests(TestCase):
         s.info.update(mp='383.5',ap='904',rp='9.5',sp='3')
         a,b=map(Save,split(s,self.state,self.root,[]))
         report=debrief.host_report(self.meta,a)
-        self.assertEqual(report.gains,dict(mp='1.5',ap='2',rp='0.25',sp='0.5'))
+        self.assertEqual(report.gains,dict(mp='2',ap='2',rp='1',sp='1'))
         self.assertEqual(report.changes,())
         for original,after in [(self.host,a),(self.guest,b)]:
             self.assertEqual(sorted((r[0],r[1]) for r in original.army.rows),
@@ -74,8 +74,8 @@ class BattleTests(TestCase):
             self.assertNotIn('jc_',after.army.text())
             self.assertIn('"_user" "player"',after.army.text())
             self.assertEqual(original.info['mods'],after.info['mods'])
-        for k in RESOURCES:
-            self.assertEqual(Decimal(a.info[k])+Decimal(b.info[k]),Decimal(s.info[k]))
+            for k in RESOURCES:
+                self.assertEqual(Decimal(after.info[k])-Decimal(original.info[k]),Decimal(report.gains[k]))
 
     def test_linked_vehicle_follows_controller_and_stays_whole(self):
         s=self.battle

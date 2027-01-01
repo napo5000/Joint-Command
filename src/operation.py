@@ -1,5 +1,6 @@
 """Read region matchups and operation layouts from the active GOH data layers."""
 from collections import defaultdict
+import os
 import random
 import re
 from typing import NamedTuple
@@ -7,13 +8,30 @@ from zipfile import ZipFile
 
 from catalog import DC,research_grid,require_conquest,NO_CONQUEST
 from conquest import blocks,check
-from mod_stack import save_stack, matches, entries
+from mod_stack import save_stack, matches, entries, identity
 
 SIZES=('Short','Normal','Long','Very Long','Unlimited')
 
 
+class ModMismatch(ValueError):
+    """The local GoH mod selection needs to change before deployment."""
+
+
+def _running_since():
+    if os.name=='nt':
+        from goh_window import game_started
+        return game_started()
+
+
 def active_mods(home,profile,*,unknown=None):
-    """Only use the selected profile's mounted layers, in game order."""
+    """Prefer a completed mount in the running game over its saved preferences."""
+    log=home/'log/game.log'
+    started=_running_since() if log.is_file() else None
+    if started is not None and log.is_file() and log.stat().st_mtime>=started:
+        missing=object()
+        live=_logged_mods(log,profile,missing,completed=True)
+        if live is not missing:
+            return live
     folder=home/'profiles'/profile
     for name in ('options.set','settings.set'):
         path=folder/name
@@ -22,43 +40,72 @@ def active_mods(home,profile,*,unknown=None):
             match=re.search(r'\{mods\b([^{}]*)\}',data,re.I)
             if match:
                 return match[1].strip() or None
+    if started is None and log.is_file():
+        return _logged_mods(log,profile,unknown)
+    return unknown
 
+
+def _logged_mods(log,profile,unknown,*,completed=False):
     # GOH logs discovery and deactivation for every subscription. Neither
     # indicates a mount. Only replay the latest application for this profile.
-    log=home/'log/game.log'
-    if not log.is_file():
-        return unknown
     selected=False
     observed=False
+    ready=False
     active={}
     with log.open(encoding='utf8',errors='replace') as stream:
         for line in stream:
-            loaded=re.search(r'Loading profile (\d+) from file',line)
+            if completed and not line.endswith('\n'):
+                continue
+            loaded=re.match(r'(?:\[[^]]+\] )?Loading profile (\d+) from file',line)
             if loaded:
                 selected=loaded[1]==profile
                 if not selected:
                     active.clear()
-                    observed=False
-            if not selected or 'Mod: ' not in line:
+                    observed=ready=False
+            if not selected:
                 continue
-            event=line.partition('Mod: ')[2].strip()
+            if observed and re.match(r'(?:\[[^]]+\] )?STARTUP stage=multiplayer_resources\b',line):
+                ready=True
+            event=re.match(r'(?:\[[^]]+\] )?Mod: (.*)',line)
+            if not event:
+                continue
+            event=event[1].strip()
             if event in ('applying mods','applying new mods'):
                 observed=True
+                ready=False
                 active.clear()
             elif event.startswith('activate mod '):
                 observed=True
+                ready=False
                 key=event.removeprefix('activate mod ').strip('"')
                 check(re.fullmatch(r'[^"{}\\/:]+(?::\d+)?',key),'Invalid active mod name.')
                 active[key.partition(':')[0].lower()]=key if ':' in key else key+':0'
             elif event.startswith('disable mod '):
+                ready=False
                 active.pop(event.removeprefix('disable mod ').lower(),None)
-    return (' '.join(f'"{name}"' for name in active.values()) or None) if observed else unknown
+    if not observed or (completed and not ready):
+        return unknown
+    return ' '.join(f'"{name}"' for name in active.values()) or None
 
 
 def campaign_mods(home,profile,root=None):
     from conversion import source_stack
     mods=save_stack(active_mods(home,profile))
     return source_stack(root,mods) if root else mods
+
+
+def _mod_label(root,name):
+    match=re.fullmatch(r'mod_(\d+)',name,re.I)
+    if match and root:
+        info=root.parents[1]/'workshop/content/400750'/match[1]/'mod.info'
+        try:
+            with info.open(encoding='utf-8-sig',errors='replace') as stream:
+                label=re.search(r'\{\s*name\s+"([^"\r\n]{1,96})"',stream.read(8192),re.I)
+                if label:
+                    return label[1]
+        except OSError:
+            pass
+    return name
 
 
 def check_mods(home,profile,expected,root=None):
@@ -76,10 +123,13 @@ def check_mods(home,profile,expected,root=None):
         actual=source_stack(root,actual)
     if matches(expected,actual):
         return
+    if ('jointcommand' in identity(actual) and 'jointcommand' not in identity(expected)
+            and tuple(n for n in identity(actual) if n!='jointcommand')==identity(expected)):
+        raise ModMismatch('In GoH Mods, disable only JointCommand and click Apply. Keep the Joint Command app open.')
     def order(raw):
-        return ' → '.join(reversed(entries(raw))) or 'no mods'
-    raise ValueError(f'GoH mods differ. Enable in this order: {order(expected)}. '
-                     f'Current order: {order(actual)}. Apply in GoH, then reconnect.')
+        return ' → '.join(_mod_label(root,n) for n in reversed(entries(raw))) or 'no mods'
+    raise ModMismatch(f'GoH mods differ. Apply this order in GoH: {order(expected)}. '
+                      f'Current order: {order(actual)}.')
 
 
 def sections(data):

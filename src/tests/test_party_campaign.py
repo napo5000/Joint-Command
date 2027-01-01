@@ -9,7 +9,7 @@ import json
 
 import debrief
 import test_conquest
-from capacity import host_warning, online_rules, validate_party, display_points, reward_shares
+from capacity import host_warning, online_rules, validate_party, display_points, resource_share
 from client import (campaign_size, client_path, host_budget, host_roster, initial_grant,
                     save_host_budget, sync_slot)
 from conquest import Army, MID, RESOURCES, Save, join_party, ownership, read_state, refs, split
@@ -52,7 +52,7 @@ class PartyCampaignTests(TestCase):
         return join_party(crew[0],crew[1:],self.out,rules=self.rules,
                           revisions=[g.digest for g in crew[1:]],grant=grant,native=native)
 
-    def test_party_cp_and_fractional_budget(self):
+    def test_party_cp_and_rounded_budget(self):
         for n in (3,4):
             with self.subTest(count=n):
                 out=self.out/str(n)
@@ -74,11 +74,10 @@ class PartyCampaignTests(TestCase):
                     self.assertEqual(slot.info['mp'],grant['mp'])
                     names.add(slot.path)
                 self.assertEqual(len(names),n-1)
-                for key in RESOURCES:
-                    amount=Decimal(host.info[key])
-                    other=Decimal(grant[key])
-                    self.assertEqual(amount+(n-1)*other,Decimal(self.host.info[key]))
-                    self.assertLess(abs(amount-other),Decimal('0.000003'))
+                shares={3:['64','234','3','1'],4:['48','175','2','1']}[n]
+                self.assertEqual([grant[k] for k in RESOURCES],shares)
+                self.assertEqual([host.info[k] for k in RESOURCES],shares)
+                self.assertEqual(initial_grant(self.host,out,commanders=n),grant)
                 rules=online_rules(self.rules,n)
                 self.assertEqual(online_rules(rules),rules)
                 self.assertEqual(rules['economy']['total'],550/n)
@@ -116,10 +115,10 @@ class PartyCampaignTests(TestCase):
                     self.assertIn(f'"reserve_{i}"',p.army.text())
                     self.assertNotIn('jc_',p.army.text())
                     self.assertEqual(sorted(stage for _,stage,_ in p.army.rows),[0,1,2,6])
-                for k in RESOURCES:
-                    self.assertEqual(sum(Decimal(p.info[k]) for p in returned),Decimal(battle.info[k]))
+                    for k in RESOURCES:
+                        self.assertEqual(Decimal(p.info[k]),Decimal(old.info[k])+1)
                 second=Save(self.join(returned))
-                self.assertTrue(all(Decimal(second.info[k])==Decimal(battle.info[k]) for k in RESOURCES))
+                self.assertTrue(all(Decimal(second.info[k])==Decimal(battle.info[k])+n-1 for k in RESOURCES))
 
     def test_three_seats_can_spend_each_whole_research_point(self):
         originals=self.party(3)
@@ -131,7 +130,7 @@ class PartyCampaignTests(TestCase):
                 for guest in crew[1:]:
                     guest.info['rp']=grant['rp']
                 spent=0
-                for total in range(initial+1,10):
+                for day in range(1,5):
                     path=self.join(crew,grant)
                     grant=None
                     battle=Save(path)
@@ -140,22 +139,31 @@ class PartyCampaignTests(TestCase):
                     returned=split(battle,path.with_name('commanders.json'),self.out,[])
                     crew=list(map(Save,returned))
                     rp=[Decimal(p.info['rp']) for p in crew]
-                    self.assertEqual(sum(rp)+spent,total)
-                    if total%3==0:
-                        self.assertEqual(rp,[total//3,total//3-spent,total//3])
-                        # A guest researches independently before the next battle.
-                        crew[1].info['rp']=str(rp[1]-1)
-                        spent+=1
+                    expected=int(initial>0)+day
+                    self.assertEqual(rp,[expected,expected-spent,expected])
+                    # A guest researches independently before the next battle.
+                    crew[1].info['rp']=str(rp[1]-1)
+                    spent+=1
 
-    def test_thirds_keep_private_spending_and_subpoint_increments(self):
-        before=[Decimal('5.666668'),Decimal('0.666666'),Decimal('2.541666')]
-        self.assertEqual(reward_shares(Decimal(0),before),[0,0,0])
-        shares=reward_shares(Decimal(1),before)
-        self.assertEqual([b+r for b,r in zip(before,shares)],[6,1,Decimal('2.875')])
-        for delta in map(Decimal,('0.000001','0.000002','0.1','1','2')):
-            shares=reward_shares(delta,before)
-            self.assertEqual(sum(shares),delta)
-            self.assertGreaterEqual(min(shares),0)
+    def test_split_rounds_up_only_when_needed(self):
+        for count in (2,3,4):
+            for total,expected in [('0',0),('0.000001',1),('1',1),(count,1),
+                                   (Decimal(count)+Decimal('0.001'),2),(7*count,7)]:
+                self.assertEqual(resource_share(total,count),expected)
+            for total in ('NaN','Infinity','-1'):
+                with self.assertRaises(ValueError):
+                    resource_share(total,count)
+
+    def test_legacy_grant_and_private_spending_survive_reopening(self):
+        from client import _share_path
+        legacy=dict(mp='95.125',ap='350',rp='3.5',sp='0.5')
+        atomic_json(_share_path(self.host,self.out,self.host.path.parent),legacy)
+        self.assertEqual(initial_grant(self.host,self.out),legacy)
+        draft=host_budget(self.host,legacy,self.out)
+        self.assertEqual(Decimal(draft.info['mp']),Decimal('95.125'))
+        draft.info['mp']='32.75'
+        save_host_budget(draft,legacy,self.out)
+        self.assertEqual(host_budget(self.host,legacy,self.out).info['mp'],'32.75')
 
     def test_missed_lobby_with_only_last_ally_surviving_preserves_party(self):
         for count in (3,4):

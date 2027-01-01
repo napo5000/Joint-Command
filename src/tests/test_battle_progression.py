@@ -46,6 +46,22 @@ class ProgressionTests(TestCase):
         for field in ('{Score 25.875}','{Veterancy 8}','{InfantryKills 12}','{TankKills 4}','{Score 45.35}'):
             self.assertEqual(again.count(field),1)
 
+    def test_recaptured_original_gun_does_not_take_allied_infantry(self):
+        battle=self.battle()
+        scout=next(iter(refs(battle.army.rows[3][2])))
+        seat=f'{{Link {scout} {{0x8000 "gunner"}}}}'
+        battle.army.parts.extend([seat, f'{{Inventory {scout} {{box {{item "medkit"}}}}}}'])
+        before=battle.army.text()
+        self.assertEqual(ownership(self.meta,battle.army),[0,0,1,1])
+        host,guest=map(Save,split(battle,self.state,self.root,[]))
+        self.assertEqual(battle.army.text(),before)
+        self.assertIn('usa_tank',host.army.text())
+        self.assertIn('{Link 0x8001 {0x8000 "driver"}}',host.army.text())
+        self.assertNotIn(seat,host.army.text()+guest.army.text())
+        self.assertNotIn('medkit',host.army.text())
+        self.assertIn('medkit',guest.army.text())
+        self.assertEqual([r[:2] for r in guest.army.rows if r[0]=='scout'],[('scout',2)])
+
     def test_duplicate_model_capture_cannot_inherit_original_stage(self):
         battle=self.battle()
         battle.army.rows.append(('eng_tank',1,' 0xf045 0xffffffff'))

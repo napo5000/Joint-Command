@@ -15,9 +15,10 @@ from catalog import Resources, digest
 from client import host_budget, host_roster, initial_grant, sync_slot
 from conquest import RESOURCES, Save, join_party, read_state, split
 from joint_orders import intact
-from mod_stack import entries
+from mod_stack import entries, save_stack
 from operation import campaign_mods
 from session import campaign, decode, frame, unpack
+from slots import publish_new, verify_prepared
 
 
 @skipUnless(os.environ.get('JC_PARSER_GAME_ROOT'),'requires local game and Workshop examples')
@@ -79,11 +80,19 @@ class WorkshopCampaignTests(TestCase):
             peers.append(b.draft)
         path=join_party(host_roster(peers[0],grant),peers[1:],out,rules=app.rules,
                         revisions=[p.digest for p in peers[1:]],grant=grant,native=True)
-        battle=Save(path)
+        target=profile/'campaign'/host.path.name
+        prepared=publish_new(host,path,target)
         state=path.with_name('commanders.json')
         required=['mod_'+item for item in reversed(mods)]
-        self.assertEqual(entries(battle.info['mods']),required)
-        self.assertNotIn(':12345',battle.info['mods'])
+        self.assertEqual(entries(prepared.info['mods']),required)
+        self.assertNotIn(':12345',prepared.info['mods'])
+        # Exercise the game-facing slot and GoH's co-op lobby rewrite, not
+        # just the original Joint Command export.
+        info=dict(prepared.info,mods=save_stack(prepared.info['mods']),
+                  seed=str(int(prepared.info['seed']) ^ 1))
+        prepared.write(out,'Workshop',info,prepared.army).replace(target)
+        battle=Save(target)
+        self.assertTrue(verify_prepared(battle,state))
         battle.info['playedGames']='1'
         rewards={key:500 if key=='mp' else 1 for key in RESOURCES}
         for key,reward in rewards.items():

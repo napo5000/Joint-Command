@@ -7,16 +7,44 @@ from copy import copy
 import json
 import hashlib
 import re
+import struct
 import time
 import uuid
 import mod_stack
 import shutil
-from capacity import COMMANDERS, commander_count, reserved, reward_shares, validate_party
+from capacity import COMMANDERS, commander_count, reserved, resource_share, validate_party
 
 RESOURCES = ('mp', 'ap', 'rp', 'sp')
 PERSONAL = ('army', 'unlockedResearch')
 SHARED = ('version', 'gameVersion', 'mods', 'enemyArmy', 'region', 'duration',
           'difficulty', 'resources', 'playedGames')
+
+
+LOBBY_DRIFT = Decimal('0.1')
+
+
+def goh_balance(total):
+    """Serialize the team's temporary balance at GoH's six significant digits."""
+    try:
+        single=struct.unpack('<f',struct.pack('<f',float(total)))[0]
+        rounded=Decimal(format(single,'.6g'))
+    except ArithmeticError as exc:
+        raise ValueError('Balance outside GoH range.') from exc
+    check(rounded.is_finite() and (not total or rounded>0),'Balance outside GoH range.')
+    return total if rounded==total else rounded
+
+
+def same_balance(saved,original,*,tolerance=LOBBY_DRIFT):
+    """Compare each resource separately, including pre-1.12 unrounded exports."""
+    try:
+        value,expected=Decimal(saved),Decimal(original)
+        if not value.is_finite() or not expected.is_finite() or min(value,expected)<0:
+            return False
+        if value==expected:
+            return True
+        return abs(value-goh_balance(expected))<=tolerance
+    except (ArithmeticError,ValueError,TypeError):
+        return False
 
 
 def resource_keys(rules=None):
@@ -51,6 +79,7 @@ def _deployment(commanders, followups):
 
 HEX = re.compile(r'\b0x[0-9a-fA-F]+\b')
 QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
+SEAT = re.compile(r'\{Link\s+('+HEX.pattern+r')\s+\{('+HEX.pattern+r')\s+'+QUOTED.pattern+r'\}\}')
 DEAD = '0xffffffff'
 MID = re.compile(r'\{MID (\d+)\}')
 SQUAD = re.compile(r'\{"([^"]+)" "(?:stage_([1-5]|specials)|)"((?:\s+0x[\da-fA-F]+)+)\}')
@@ -155,6 +184,39 @@ class Army:
 
     def equipment(self):
         return {HEX.search(part)[0] for part in self.parts if part.startswith('{Entity ')}
+
+    def dismounted(self,remove):
+        """Detach only known human seats, clearing the tag when the last seat empties."""
+        equipment=self.equipment()
+        humans={HEX.search(p)[0] for p in self.parts if p.startswith('{Human ')}
+        detached=set()
+        occupied=set()
+        result=copy(self)
+        result.parts=[]
+        for part in self.parts:
+            if part.startswith('{Link '):
+                seat=SEAT.fullmatch(part)
+                if seat and seat[1] in humans and seat[2] in equipment and remove(seat[1],seat[2]):
+                    detached.add(seat[2])
+                    continue
+                occupied.update(refs(part)&equipment)
+            result.parts.append(part)
+        empty=detached-occupied
+        if empty:
+            parts=[]
+            for part in result.parts:
+                if part.startswith('{Tags ') and refs(part)<=empty:
+                    part=re.sub(r'\s+"\+garrisoned"','',part)
+                    if '"' not in part:
+                        continue
+                parts.append(part)
+            result.parts=parts
+        return result
+
+    def separate(self,index):
+        """A card owns its saved row, including crew, but never a visiting squad."""
+        selected=refs(self.rows[index][2])
+        return self.dismounted(lambda human,hull:(human in selected)!=(hull in selected))
 
     def subset(self, assignments):
         # Each input row maps to a new stage or None to exclude it.
@@ -322,8 +384,11 @@ def join_party(host, guests, parent, *, rules, revisions, grant, orders='',nativ
         combined=combined.combine(army)
     from joint_orders import clear,register
     from debrief import roster_stats
+    from evacuation import recover, recover_legacy
     players[0]['roster_stats']=roster_stats(host.army)
     clear(combined)
+    recover(combined)
+    recover_legacy(combined, parent, host.info, preparing=True)
     info = host.info.copy()
     # Each guest already paid out of their share. Deduct all guest grants once
     # from the transient copy, preserving the original slot for Undo.
@@ -335,7 +400,9 @@ def join_party(host, guests, parent, *, rules, revisions, grant, orders='',nativ
             check(balance>=0, f'Host spent the reserved {key.upper()} share. Restore the balance before preparing.')
             players[0]['personal'][key]=format(balance,'f')
         check(all(Decimal(p['personal'][key])>=0 for p in players), 'Invalid '+key.upper()+' balance.')
-        info[key]=format(sum(Decimal(p['personal'][key]) for p in players),'f')
+        # Only the combined GoH export uses the game's save precision.
+        total=sum(Decimal(p['personal'][key]) for p in players)
+        info[key]=format(goh_balance(total),'f')
     unlocks = info.get('unlockedResearch', '')
     for n in range(2, max(r[1] for r in combined.rows)+1):
         tech = f'"reinforcement_stage_{n}"'
@@ -382,8 +449,8 @@ def read_state(path, battle):
         if k=='seed':
             continue
         if k == 'mods':
-            check(mod_stack.identity(state.get('battle_mods',v),ignore_capacity=True) ==
-                  mod_stack.identity(battle.info.get(k),ignore_capacity=True), 'Campaign mods changed')
+            from slots import battle_mods_match
+            check(battle_mods_match(battle,Path(path),state,result=True), 'Campaign mods changed')
             continue
         expected = str(int(v)+1) if k == 'playedGames' else v
         check(battle.info.get(k) == expected, 'Wrong result or campaign: ' + k + ' must be ' + str(expected))
@@ -468,6 +535,10 @@ def split(battle, state_path, parent, reserve_owners):
     check(all(s != 6 for _,s,_ in battle.army.rows), "Unexpected special call-in in battle result")
     reserve=set()
     returning,resolved=return_plan(state,battle.army,reserve)
+    from evacuation import recover, recover_legacy
+    returning.parts = returning.parts.copy()
+    recover(returning)
+    recover_legacy(returning, Path(state_path).parent, battle.info)
     count=len(state['players'])
     check(len(reserve_owners)==resolved.count(None),
           'Assign every unresolved squad.')
@@ -477,13 +548,19 @@ def split(battle, state_path, parent, reserve_owners):
     check(all(len({assigned[i] for i in group})==1 for group in returning.groups()),
           'Keep each vehicle and its linked crew together.')
     label = 'Round ' + str(battle.info['playedGames']) + ' ' + uuid.uuid4().hex[:8]
-    baseline=state.get('battle_start',state['players'][0]['personal'])
+    baseline=state.get('lobby_start',state.get('battle_start',state['players'][0]['personal']))
     rewards={}
     for k in state.get('battle_start',RESOURCES):
         check(k in battle.info,'The game did not return the '+k.upper()+' balance. Check campaign mods.')
-        delta = Decimal(battle.info[k]) - Decimal(baseline[k])
+        # If we missed lobby creation, a rounded but otherwise unchanged
+        # resource is neither a reward nor evidence of spending.
+        delta=Decimal(battle.info[k])-Decimal(baseline[k])
+        # A real, small positive reward is still spendable. Allow residual
+        # negative drift, but never turn a lobby rewrite into a reward.
+        if same_balance(battle.info[k],baseline[k],tolerance=LOBBY_DRIFT if delta<0 else 0):
+            delta=Decimal(0)
         check(delta >= 0, f'{k.upper()} decreased. Use the post-battle save before spending or resupplying.')
-        rewards[k] = reward_shares(delta,[Decimal(p['personal'][k]) for p in state['players']])
+        rewards[k] = resource_share(delta,count)
     def write(folder):
         paths = []
         for i, player in enumerate(state['players']):
@@ -498,7 +575,7 @@ def split(battle, state_path, parent, reserve_owners):
             info.pop('unlockedResearch', None)
             info.update(player['personal'])
             for k in rewards:
-                info[k] = format((Decimal(info[k]) + rewards[k][i]).normalize(), 'f')
+                info[k] = format((Decimal(info[k]) + rewards[k]).normalize(), 'f')
             stages = [(0 if index in reserve else personal_stage(state,squad)) if owner==i else None
                       for index,(squad,owner) in enumerate(zip(returning.rows,assigned))]
             army = returning.subset(stages).combine(Army(player['reserve']))

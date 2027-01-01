@@ -1,11 +1,10 @@
 """Shared battle limits and each commander's independent online allowance."""
 
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_CEILING
 from math import isfinite
 
 COMMANDERS = 2  # Default for existing campaigns and two-player manifests.
 _STAGES = ('I', 'II', 'III', 'IV', 'V')
-MICRO = Decimal('0.000001')
 
 
 def commander_count(value):
@@ -14,34 +13,12 @@ def commander_count(value):
     return value
 
 
-def guest_share(balance, commanders):
-    """A repeating third leaves the rounding remainder with the host."""
-    value = Decimal(balance)
+def resource_share(balance, commanders):
+    """Each commander receives the same whole share, including the host."""
+    value = Decimal(str(balance))
     if not value.is_finite() or value < 0:
         raise ValueError('Cannot share an invalid balance.')
-    part = value / commander_count(commanders)
-    if commanders == 3 and part.as_tuple().exponent < -6:
-        part = part.quantize(MICRO,rounding=ROUND_DOWN)
-    return part
-
-
-def reward_shares(delta, balances):
-    """Carry the previous division's rounding remainder into this reward."""
-    count=len(balances)
-    share=guest_share(delta,count)
-    if count==3 and delta:
-        # Both guests receive identical thirds, truncated to six places. The
-        # host holds 0, 1 or 2 extra micro-points. Recover only that common
-        # difference, ignoring independent purchases at coarser precision.
-        differences=[balances[0]-balance for balance in balances[1:]]
-        residuals={d-d.quantize(MICRO.scaleb(1)) for d in differences}
-        if len(residuals)==1:
-            carry=residuals.pop()
-            if 0<carry<=2*MICRO:
-                corrected=guest_share(delta+carry,count)
-                if 2*corrected<=delta:
-                    share=corrected
-    return [delta-(count-1)*share]+[share]*(count-1)
+    return (value / commander_count(commanders)).to_integral_value(rounding=ROUND_CEILING)
 
 
 def unit_cp(unit, name):
@@ -94,11 +71,14 @@ def display_points(value):
 
 
 def reserved(grant):
-    """Each client gets one share. The host reserves all client shares."""
+    """Deduct only the original pool minus the host's rounded share."""
     if not grant:
         return {}
     guests = commander_count(grant.get('commanders', COMMANDERS)) - 1
-    return {k: Decimal(v)*guests for k,v in grant.items() if k!='commanders'}
+    # Existing campaigns lack this credit and retain their committed grants.
+    credit = grant.get('_rounding', {})
+    return {k: Decimal(v)*guests - Decimal(credit.get(k, 0))
+            for k,v in grant.items() if k not in ('commanders', '_rounding')}
 
 
 def online_rules(rules, commanders=None):

@@ -165,33 +165,97 @@ class Builder:
         self.draft.army=combined
         self.info[currency]=amount(balance)
 
-    def reinforce(self,index,apply=False):
+    def _replacements(self,index,budget=None):
         key,stage,raw=self.army.rows[index]
+        ids=HEX.findall(raw)
+        if stage==6 or DEAD not in ids:
+            return 0,[]
         spec=self.units.get(key)
-        check(spec and stage!=6,'No replacement roster available.')
+        check(spec,'No replacement roster available for '+label(key)+'.')
         slots=list(zip(spec['crew'],spec['crew_cost'],strict=True))
         for position,_ in spec['vehicles']:
             slots.insert(position,None)
-        ids=HEX.findall(raw)
         check(len(ids)==len(slots),'Squad composition has changed. Cannot identify casualties.')
         lost=[i for i,member in enumerate(ids) if member==DEAD and slots[i]]
-        check(lost,'No missing personnel in this squad.')
-        from maintenance import replacement_price
-        price=replacement_price(self.army,ids,slots,lost,spec['vehicles'])
-        if apply:
-            balance=Decimal(self.info['mp'])-price
-            check(balance>=0,'Not enough MP for replacements.')
-            members,records=self.new_entities([('Human',slots[i][0]) for i in lost])
-            for i,member in zip(lost,members,strict=True):
-                ids[i]=member
-            draft=deepcopy(self.army)
-            draft.rows[index]=(key,stage,' '+' '.join(ids))
+        if not lost:
+            return 0,[]
+        from replacement_crew import replacements
+        price,recruits=replacements(self,spec,ids,slots,lost)
+        entries=list(zip(lost,recruits,strict=True))
+        if budget is None or price<=budget:
+            return price,entries
+        # The resolved roster includes local crew prices for captured guns.
+        # Fill as many whole seats as possible, keeping the saved slot indices.
+        picked=[]
+        price=Decimal(0)
+        for pos,entry in sorted(entries,key=lambda pair:Decimal(str(slots[pair[0]][1]))):
+            cost=Decimal(str(slots[pos][1]))
+            if price+cost>budget:
+                break
+            picked.append((pos,entry))
+            price+=cost
+        return price,picked
+
+    def _apply_restoration(self,mp,ap,parts,casualties):
+        balances={key:Decimal(self.info[key])-cost for key,cost in [('mp',mp),('ap',ap)] if cost}
+        for key,value in balances.items():
+            check(value>=0,f'Not enough {key.upper()}. You need {amount(-value)} more.')
+        draft=copy(self.army)
+        draft.rows=self.army.rows.copy()
+        draft.parts=parts
+        if casualties:
+            members,records=self.new_entities([entry for _,slots in casualties for _,entry in slots])
+            replacements=iter(members)
+            for index,slots in casualties:
+                key,stage,raw=draft.rows[index]
+                ids=HEX.findall(raw)
+                for position,_ in slots:
+                    ids[position]=next(replacements)
+                draft.rows[index]=(key,stage,' '+' '.join(ids))
             draft.parts=records+draft.parts
-            draft.validate()
-            self.checkpoint()
-            self.draft.army=draft
-            self.info['mp']=amount(balance)
+        draft.validate()
+        self.checkpoint()
+        self.draft.army=draft
+        self.info.update({key:amount(value) for key,value in balances.items()})
+
+    def reinforce(self,index,apply=False):
+        price,slots=self._replacements(index)
+        check(slots,'No missing personnel in this squad.')
+        if apply:
+            self._apply_restoration(price,0,self.army.parts,[(index,slots)])
         return price
+
+    def resupply(self,indices,apply=False,*,issues=None):
+        """Quote full restoration or buy affordable crew, repairs and rounds in one edit."""
+        from maintenance import repair_parts,resupply
+        indices=tuple(dict.fromkeys(indices))
+        casualties=[]
+        money=Decimal(self.info['mp']) if apply else None
+        supply=Decimal(self.info['ap']) if apply else None
+        crew=Decimal(0)
+        for i in indices:
+            try:
+                price,slots=self._replacements(i,money-crew if apply else None)
+            except ValueError as exc:
+                # An unknown breed must not block known ammo or other cards.
+                if issues is None:
+                    raise
+                issues.append(str(exc))
+                continue
+            if slots:
+                casualties.append((i,slots))
+                crew+=price
+        budgets=(money-crew,supply) if apply else None
+        (mp,ap),parts=repair_parts(self.army,indices,self.economy,allow_empty=True,budgets=budgets)
+        mp+=crew
+        repaired=copy(self.army)
+        repaired.parts=parts
+        ammo,parts=resupply(repaired,indices,self.economy,self.ammo,allow_empty=True,
+                            budget=supply-ap if apply else None)
+        ap+=ammo
+        if apply and (mp or ap):
+            self._apply_restoration(mp,ap,parts,casualties)
+        return mp,ap
 
     def move(self,index,stage):
         group=self.army.group(index)
@@ -207,7 +271,7 @@ class Builder:
             # Check research against the current roster. A proposed stage
             # must not count as evidence that it has already been unlocked.
             for i in group:
-                check(refs(moved[i][2]),'No surviving members. Reinforce or release this squad.')
+                check(refs(moved[i][2]),'No surviving members. Resupply or sell this squad.')
                 self.fits(moved[i][0],stage,i)
             if len(group)>1:
                 extra=sum(unit_cp(self.units[key],key) for key,wave,_ in
@@ -218,29 +282,31 @@ class Builder:
 
     def refund(self,index):
         key,stage,ids=self.army.rows[index]
-        if 'sp' in self.units.get(key,{}):
+        unit=self.units.get(key,{})
+        if 'sp' in unit:
             check(self.testing,'Existing support is preserved.')
-            return Decimal(self.units[key]['sp'])
-        check(stage!=6 and self.units.get(key,{}).get('mp') is not None,'No sale price available for this unit.')
-        check(DEAD not in HEX.findall(ids),'Cannot value a squad with missing members.')
-        return Decimal(self.units[key]['mp'])*Decimal(self.economy['sell'])
+            return Decimal(unit['sp'])
+        check(stage!=6 and unit.get('mp') is not None,'No sale price available for this unit.')
+        from sale import sale_credit
+        return sale_credit(self.army,index,unit,self.economy)
 
     def _remove(self,index):
         # A captured vehicle can have a separate crew row. Break its seating
         # links only on dismissal, keeping the other row and its equipment.
         index=range(len(self.army.rows))[index]
-        removed=refs(self.army.rows[index][2])
-        source=copy(self.army)
-        source.parts=[part for part in self.army.parts
-                      if not (part.startswith('{Link ') and refs(part) & removed)]
+        source=self.army.separate(index)
         kept=source.subset([None if i==index else row[1] for i,row in enumerate(source.rows)])
         self.checkpoint()
         self.draft.army=kept
 
     def releasable(self,index):
-        key,stage,ids=self.army.rows[index]
-        return (stage!=6 and 'sp' not in self.units.get(key,{})
-                and (self.units.get(key,{}).get('mp') is None or DEAD in HEX.findall(ids)))
+        key,stage,_=self.army.rows[index]
+        if stage==6 or 'sp' in self.units.get(key,{}):
+            return False
+        try:
+            return not self.refund(index)
+        except ValueError:
+            return True
 
     def release(self,index):
         check(self.releasable(index),'Only unpriced or damaged units can be released without a refund.')

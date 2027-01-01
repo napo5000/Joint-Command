@@ -41,7 +41,7 @@ class ClientTests(unittest.TestCase):
             app.open_host_planner()
             self.assertFalse(app.net.connected)
             b=app.planner.model
-            self.assertEqual([Decimal(b.info[k]) for k in RESOURCES],[376,500,3,Decimal('1.5')])
+            self.assertEqual([Decimal(b.info[k]) for k in RESOURCES],[376,500,3,2])
             self.assertEqual(b.economy['total'],275)
             b.recruit(rifle,1)
             with self.assertRaisesRegex(ValueError,'Stage CP'):
@@ -151,7 +151,7 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(lobby_status(host),'Player is building army...')
             launch.assert_not_called()
             self.assertEqual(guest.local.info['mp'],'600')
-            self.assertEqual(guest.local.info['rp'],'3.5')
+            self.assertEqual(guest.local.info['rp'],'4')
             self.assertEqual(guest.planner.model.economy['caps'],[30,40,50,60,70])
             self.assertEqual(guest.planner.model.economy['total'],275)
             guest.planner.cancel()

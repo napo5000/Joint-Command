@@ -1,11 +1,12 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 from zipfile import ZipFile
 
 from catalog import Resources, BASE, DC
 from mod_stack import entries, matches, save_stack
-from operation import check_mods
+from operation import active_mods,check_mods,ModMismatch
 
 
 class ModStackTests(TestCase):
@@ -33,6 +34,62 @@ class ModStackTests(TestCase):
         check_mods(self.home,'1',self.mods)
         with self.assertRaisesRegex(ValueError,'Current order'):
             check_mods(self.home,'1','"mod_77:0" "Balance Patch:0"')
+
+    def log(self,text):
+        path=self.home/'log/game.log'
+        path.parent.mkdir(exist_ok=True)
+        path.write_text('[00:00:01] Loading profile 1 from file options.set\n'+text)
+        return path.stat().st_mtime
+
+    def test_live_completed_mod_application_beats_saved_preferences(self):
+        (self.profile/'options.set').write_text('{mods "old:0"}')
+        end=self.log('[00:00:02] Mod: applying mods\n'
+                     '[00:00:02] Mod: activate mod old\n'
+                     '[00:00:03] STARTUP stage=multiplayer_resources mod_frame=1\n'
+                     '[00:01:00] Mod: applying new mods\n'
+                     '[00:01:01] Mod: disable mod JointCommand\n'
+                     '[00:01:01] Mod: activate mod mod_77\n'
+                     '[00:01:02] Mod: activate mod Balance Patch\n'
+                     '[00:01:03] STARTUP stage=multiplayer_resources mod_frame=2\n')
+        with patch('operation._running_since',return_value=end-10):
+            self.assertEqual(entries(active_mods(self.home,'1')),['mod_77','Balance Patch'])
+            check_mods(self.home,'1',self.mods)
+        # A completed vanilla mount is distinct from an unknown mount.
+        end=self.log('Mod: applying mods\nSTARTUP stage=multiplayer_resources mod_frame=0\n')
+        with patch('operation._running_since',return_value=end-10):
+            self.assertIsNone(active_mods(self.home,'1'))
+            check_mods(self.home,'1',None)
+
+    def test_stale_incomplete_or_other_profile_log_uses_saved_order(self):
+        saved='"mod_77:0" "Balance Patch:0"'
+        (self.profile/'options.set').write_text('{mods '+saved+'}')
+        mount='Mod: applying mods\nMod: activate mod old\n'
+        completed=mount+'STARTUP stage=multiplayer_resources mod_frame=1\n'
+        for reason,log,offset in (
+            ('stale',completed,10),('closed',completed,None),('incomplete',mount,-10),
+            ('truncated',completed.rstrip(),-10),
+            ('applying again',completed+'Mod: applying new mods\nMod: activate mod extra\n',-10),
+            ('other profile',completed+'Loading profile 2 from file options.set\n'+completed,-10)):
+            end=self.log(log)
+            with self.subTest(reason=reason),patch('operation._running_since',return_value=(
+                    None if offset is None else end+offset)):
+                self.assertEqual(active_mods(self.home,'1'),saved)
+
+    def test_mod_warnings_distinguish_order_from_extra_companion(self):
+        (self.main.parent/'mod.info').write_text('{mod {name "Core pack"}}')
+        options=self.profile/'options.set'
+        options.write_text('{mods "Balance Patch:0" "mod_77:42"}')
+        with self.assertRaises(ModMismatch) as error:
+            check_mods(self.home,'1',self.mods,self.game)
+        self.assertIn('Core pack → Balance Patch',str(error.exception))
+        self.assertIn('Current order: Balance Patch → Core pack',str(error.exception))
+        options.write_text('{mods "mod_77:42" "Balance Patch:0" "jointcommand:0"}')
+        with self.assertRaisesRegex(ModMismatch,'disable only JointCommand.*Apply') as error:
+            check_mods(self.home,'1',self.mods,self.game)
+        self.assertIn('Keep the Joint Command app open',str(error.exception))
+        options.write_text('{mods "Balance Patch:0" "mod_77:42" "JointCommand:0"}')
+        with self.assertRaisesRegex(ModMismatch,'Current order'):
+            check_mods(self.home,'1',self.mods,self.game)
 
     def test_required_layers_must_be_active_in_the_declared_order(self):
         (self.main.parent/'mod.info').write_text('{name "Original"}')

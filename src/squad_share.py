@@ -1,4 +1,4 @@
-"""Transfer one squad or a vehicle with its linked crew between planning drafts."""
+"""Transfer one campaign row, including its own crew, between planning drafts."""
 from hashlib import sha256
 import json
 from queue import Full
@@ -49,9 +49,10 @@ def planning(app):
             and fingerprint(app.local.path)==app.local.digest)
 
 
-def contents(rules,squad):
-    """Allow unpriced captured equipment in reserve only, never support or a second group."""
-    check(len(squad.groups())==1 and len(squad.rows)<=64,'Expected one squad or a linked vehicle group.')
+def contents(rules,squad,*,resuming=False):
+    """Honor a previously journaled delivery, but never accept a new multi-row share."""
+    check(len(squad.rows)==1 or (resuming and len(squad.rows)<=64 and len(squad.groups())==1),
+          'Select a single squad or vehicle to share.')
     equipment=squad.equipment()
     specs={}
     cost=0
@@ -68,12 +69,20 @@ def contents(rules,squad):
 
 
 def shareable(builder,index):
-    group=builder.army.group(index)
-    if any(builder.army.rows[i][1]==6 or 'sp' in builder.units.get(builder.army.rows[i][0],{})
-           for i in group):
+    if type(index) is not int or not 0<=index<len(builder.army.rows):
         return False
-    return (all(builder.army.rows[i][0] in builder.units for i in group)
-            or any(refs(builder.army.rows[i][2]) & builder.army.equipment() for i in group))
+    key,stage,ids=builder.army.rows[index]
+    return (stage!=6 and 'sp' not in builder.units.get(key,{}) and
+            (key in builder.units or bool(refs(ids) & builder.army.equipment())))
+
+
+def split_share(army,index):
+    """Dismount visitors to the selected row without changing the live draft."""
+    check(type(index) is int and 0<=index<len(army.rows),'Select a squad or vehicle to share.')
+    detached=army.separate(index)
+    squad=detached.subset([0 if i==index else None for i in range(len(army.rows))])
+    kept=detached.subset([None if i==index else s for i,(_,s,_) in enumerate(army.rows)])
+    return squad,kept
 
 
 def send(app,p,index,out):
@@ -84,9 +93,7 @@ def send(app,p,index,out):
     if not b.sharing:
         check(shareable(b,index),'Cannot share this squad with the active mods.')
         before=signature(b.army)
-        group=b.army.group(index)
-        squad=b.army.subset([0 if i in group else None for i in range(len(b.army.rows))])
-        kept=b.army.subset([None if i in group else s for i,(_,s,_) in enumerate(b.army.rows)])
+        squad,kept=split_share(b.army,index)
         specs,_=contents(app.rules,squad)
         names=' + '.join(p.title_for(key) for key in specs)
         selected=confirm(p,names)
@@ -104,7 +111,7 @@ def send(app,p,index,out):
         if target is not None:
             packet['target']=target
         check(len(packet['scene'])<=2**20,'Squad exceeds the transfer size limit.')
-        atomic_json(path,dict(packet=packet,index=index,group=group,before=before,after=signature(kept)))
+        atomic_json(path,dict(packet=packet,index=index,before=before,after=signature(kept)))
         b.sharing=True
     pending=json.loads(path.read_text(encoding='utf8'))
     check(signature(b.army)==pending['before'],'The sending draft changed. Restore it before retrying.')
@@ -139,6 +146,7 @@ def save_change(app,p,army):
 def deliver(app,p,packet,receipt):
     b=p.model
     before=signature(b.army)
+    saved=None
     if receipt.exists():
         saved=json.loads(receipt.read_text(encoding='utf8'))
         if saved.get('done') or before==saved['after']:
@@ -149,9 +157,11 @@ def deliver(app,p,packet,receipt):
     scene=packet.get('scene')
     check(isinstance(scene,str) and len(scene)<=2**20,'Invalid squad.')
     squad=Army(scene)
-    specs,cost=contents(app.rules,squad)
+    specs,cost=contents(app.rules,squad,resuming=saved is not None)
     check(within_cp(b.economy,b.used()+cost),'Not enough army CP.')
     merged=b.army.combine(squad)
+    if saved is not None:
+        check(signature(merged)==saved['after'],'The pending squad changed. Retry the original transfer.')
     names=' + '.join(p.title_for(key) for key in specs)
     unpriced=None in specs.values()
     check(confirm(p,names,receiving=True,sender=packet.get('sender') if getattr(app,'party_size',2)>2 else None),'Squad declined.')
@@ -186,8 +196,13 @@ def event(app,packet,out):
         b=p.model
         if packet.get('accepted') is True:
             check(signature(b.army)==pending['before'],'Draft changed before confirmation.')
-            group=pending.get('group',[pending['index']])
-            kept=b.army.subset([None if i in group else s for i,(_,s,_) in enumerate(b.army.rows)])
+            if 'group' in pending:
+                # A previous version may already have delivered the entire
+                # linked group. Only remove exactly what its ledger recorded.
+                group=pending['group']
+                kept=b.army.subset([None if i in group else s for i,(_,s,_) in enumerate(b.army.rows)])
+            else:
+                _,kept=split_share(b.army,pending['index'])
             check(signature(kept)==pending['after'],'Squad selection changed.')
             save_change(app,p,kept)
             p.notice='Squad sent to your ally’s reserve.'

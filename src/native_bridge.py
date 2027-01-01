@@ -21,6 +21,9 @@ CHANNEL_SIZE=4096+65536
 MANUAL_LOAD=16
 MANUAL_MAP=32
 NAVIGATION=MANUAL_LOAD|MANUAL_MAP
+RETURN_STATES=(4,5,8)  # Lobby, live battle, or finished
+RETURN_WAIT_MS=90000
+RETURN_MANUALLY='Automatic return failed. Go to the GOH main menu to finish syncing.'
 assert HEADER.size==48 and 32+REQUEST.size==528
 
 FAILURES={
@@ -144,6 +147,8 @@ class Launch:
         self.invitee=0
         self.warning=''
         self.returning=False
+        self.return_deadline=0
+        self.return_digest=b''
         self.registration=meta.get('native','')
         self.flags=1
         self.counts=(0,)*5
@@ -203,12 +208,15 @@ class Launch:
         if save.digest==self.digest or int(save.info['playedGames'])!=self.next_battle:
             return False
         state=read(self.view,self.pid)
-        if not state or state.ticket!=self.ticket or state.action or state.status not in (4,5,8):
+        if not state or state.ticket!=self.ticket or state.action or state.status not in RETURN_STATES:
             return False
         if fingerprint(self.path)!=save.digest:
             raise ValueError('GOH is still saving. Waiting for the final result.')
-        self.view[776:840]=save.digest.encode('ascii')
-        ct.c_uint64.from_buffer(self.view,40).value=ticks()+5000
+        now=ticks()
+        self.return_deadline=now+RETURN_WAIT_MS
+        self.return_digest=save.digest.encode('ascii')
+        self.view[776:840]=self.return_digest
+        ct.c_uint64.from_buffer(self.view,40).value=now+5000
         ct.c_long.from_buffer(self.view,8).value=3
         self.returning=True
         return True
@@ -256,13 +264,27 @@ class Launch:
             self.ticket=submit(self.view,self.pid,self.path,self.digest,self.counts,self.flags,self.registration,self.ally,self.invitee,self.extras)
             return None
         state=read(self.view,self.pid)
-        if not state or state.ticket!=self.ticket or ticks()-state.heartbeat>120000:
+        tick=ticks()
+        if not state or state.ticket!=self.ticket or tick-state.heartbeat>120000:
+            if self.returning:
+                raise ValueError(RETURN_MANUALLY)
             raise ValueError('GOH stopped responding to Joint Command.')
         if state.action:
+            # GOH only consumes the return on a rendered frame. Keep it leased
+            # while the game is minimized or transitioning out of the battle.
+            # Never extend an initial load, a cancelled return or a DLL-owned action.
+            if self.returning and state.action==3:
+                lease=struct.unpack_from('<Q',self.view,40)[0]
+                if (tick>=self.return_deadline or not tick<=lease<=tick+10000
+                        or state.status not in RETURN_STATES or self.view[776:840]!=self.return_digest):
+                    raise ValueError(RETURN_MANUALLY)
+                ct.c_uint64.from_buffer(self.view,40).value=min(tick+5000,self.return_deadline)
             return None
         if state.status<0:
+            if self.returning:
+                raise ValueError(RETURN_MANUALLY)
             raise ValueError(FAILURES.get(state.status,'Check the current screen in GOH.'))
-        ct.c_uint64.from_buffer(self.view,40).value=ticks()+5000
+        ct.c_uint64.from_buffer(self.view,40).value=tick+5000
         change=state.status,state.detail
         if self.last==change:
             return None

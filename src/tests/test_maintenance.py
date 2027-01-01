@@ -5,7 +5,7 @@ import unittest
 
 from army_builder import Builder
 from conquest import Army
-from maintenance import maintenance_catalog, vehicle_rates
+from maintenance import maintenance_catalog, repair_parts, resupply, vehicle_rates
 
 RULES="""{Standard {ResupplyCost {Human {Weight 1 AP}}
 {Vehicles {Weight 2 AP} {BrokenComponent {body 40 % MP 1 % AP}
@@ -85,6 +85,126 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn(KEEP,b.army.parts[0])
         b.undo()
         self.assertEqual(b.army.text(),before)
+
+    def test_budget_fills_whole_rounds_then_uses_remainder_for_cheaper_stacks(self):
+        b=self.b
+        before=b.army.parts.copy()
+        cost,parts=resupply(b.army,[0,0],b.economy,b.ammo,budget=Decimal('0.25'))
+        self.assertEqual(cost,Decimal('0.24'))
+        self.assertEqual(b.army.parts,before)
+        self.assertEqual(parts[2],BOX.replace('21','22'))
+        self.assertIn('"rifle" "ammo" 4 {cell',parts[3])
+        b.army.parts=parts
+        Army(b.army.text())
+        self.assertEqual(resupply(b.army,[0],b.economy,b.ammo,budget=Decimal('0.01'),allow_empty=True),(0,parts))
+        cost,parts=resupply(b.army,[0],b.economy,b.ammo,budget=Decimal('0.02'))
+        self.assertEqual(cost,Decimal('0.02'))
+        self.assertEqual(parts[2],b.army.parts[2])
+        self.assertIn('"rifle" "ammo" 5 {cell',parts[3])
+
+    def test_budget_does_not_reserve_space_for_unaffordable_shells(self):
+        b=self.b
+        b.army.parts[2]='{Inventory 0x8000 {box {clear}}}'
+        rules=dict(b.economy,vehicle_boxes={'gun':[3,1]},
+                   vehicle_ammo={'gun':{'round ap ammo':[3,'500'],'round he ammo':[6,'100']}},
+                   ammo_sizes={'round ap ammo':[3,1],'round he ammo':[3,1]})
+        cost,parts=resupply(b.army,[0],rules,{},budget=Decimal('0.4'))
+        self.assertEqual(cost,Decimal('0.4'))
+        self.assertEqual(parts[2],'{Inventory 0x8000 {box {clear}{item "round" "he" "ammo" 2 {cell 0 0}}}}')
+        b.army.parts=parts
+        Army(b.army.text())
+        cost,parts=resupply(b.army,[0],rules,{},budget=Decimal('3'))
+        self.assertEqual(cost,Decimal('0.8'))
+        self.assertEqual(parts[2],b.army.parts[2].replace(' 2 {cell',' 6 {cell'))
+
+    def test_budget_skips_whole_components_without_mutating_other_damage(self):
+        b=self.b
+        b.army.parts[0]=b.army.parts[0].replace(TRACK+BODY,BODY+TRACK)
+        before=b.army.parts.copy()
+        cost,parts=repair_parts(b.army,[0,0],b.economy,budgets=(18,Decimal('1.8')))
+        self.assertEqual(cost,(18,Decimal('1.8')))
+        self.assertEqual(b.army.parts,before)
+        self.assertEqual(parts[0],before[0].replace(TRACK,''))
+        b.army.parts=parts
+        for limits in ((72,Decimal('1.799')),(71,10),(0,0)):
+            self.assertEqual(repair_parts(b.army,[0],b.economy,budgets=limits,allow_empty=True),((0,0),parts))
+        b.economy['repairs']['body']=['0','1']
+        cost,parts=repair_parts(b.army,[0],b.economy,budgets=(0,Decimal('1.8')))
+        self.assertEqual(cost,(0,Decimal('1.8')))
+        self.assertEqual(parts[0],b.army.parts[0].replace(BODY,''))
+
+    def test_default_ammo_and_intact_gun_can_still_need_crew(self):
+        b=self.b
+        b.army.rows=[('gun',0,' 0x8000 0xffffffff 0xffffffff')]
+        b.army.parts=['{Entity "gun" 0x8000 {CapturedByUser}{Component "wheel" {Health 90}}}']
+        before=b.army.parts.copy()
+        self.assertEqual(resupply(b.army,[0],b.economy,b.ammo,allow_empty=True),(0,before))
+        self.assertEqual(repair_parts(b.army,[0],b.economy,allow_empty=True),((0,0),before))
+        with self.assertRaisesRegex(ValueError,'ammunition'):
+            resupply(b.army,[0],b.economy,b.ammo)
+        self.assertEqual(b.army.parts,before)
+
+    def test_implicit_single_round_in_serialized_inventory(self):
+        b=self.b
+        b.army.parts[2]=BOX.replace(' 21 {cell',' {cell')
+        b.army.parts[3]=b.army.parts[3].replace(' 2 {cell',' {cell')
+        cost,parts=resupply(b.army,[0],b.economy,b.ammo)
+        self.assertEqual(cost,Decimal('4.48'))
+        self.assertEqual(parts[2],BOX.replace(' 21 {cell',' 23 {cell'))
+        self.assertEqual(parts[3],b.army.parts[3].replace(' {cell',' 5 {cell'))
+        b.army.parts=parts
+        self.assertEqual(resupply(b.army,[0],b.economy,b.ammo,allow_empty=True),(0,parts))
+
+    def test_empty_quote_does_not_authorize_unpriced_supplies(self):
+        b=self.b
+        b.economy['vehicle_ammo_rate']=None
+        with self.assertRaisesRegex(ValueError,'ammo cost'):
+            resupply(b.army,[0],b.economy,b.ammo,allow_empty=True)
+        b.economy['repairs']['body']=None
+        with self.assertRaisesRegex(ValueError,'repair price'):
+            repair_parts(b.army,[0],b.economy,allow_empty=True)
+
+    def test_fully_spent_shells_use_mounted_size_and_free_cells_only(self):
+        files={'set/stuff/shell/round.he.ammo':'{bullet {inventory {weight 100}{size 3 1}}}',
+               'set/stuff/shell/round.ap.ammo':'{bullet {inventory {weight 120}{size 2 1}}}',
+               'properties/gun.ext':'{extender "inventory" {box {Size 4 2}}}',
+               'entity/-vehicle/gun.def':'(include "/properties/gun.ext")'
+                   '{extender "inventory" {box {item "round ap" 10}{item "round he" 6}}}'}
+        vfs=SimpleNamespace(files={k:(1,) for k in files},read=lambda k:files[k].encode())
+        rules={}
+        maintenance_catalog(vfs,SimpleNamespace(chassis={}),rules,RULES,{'gun'})
+        a=self.b.army
+        a.parts[2]='{Inventory 0x8000 {box {clear}{item "round" "ap" "ammo" 10 {cell 0 0}}}}'
+        old=a.parts.copy()
+        cost,parts=resupply(a,[0],rules,{})
+        self.assertEqual((cost,a.parts),(Decimal('1.2'),old))
+        self.assertIn('{item "round" "he" "ammo" 6 {cell 0 1}}',parts[2])
+        a.parts=parts
+        Army(a.text())
+        self.assertEqual(resupply(a,[0],rules,{},allow_empty=True),(0,parts))
+        for box in (old[2].replace('{clear}',''),old[2].replace('{clear}','{clear}{item "trophy" {cell 2 0}}'),
+                    old[2].replace('0 0','3 0'),old[2].replace('{clear}','{clear}{item 0x8001}')):
+            a.parts[2]=box
+            self.assertEqual(resupply(a,[0],rules,{},allow_empty=True),(0,a.parts))
+        a.parts[2]=old[2]
+        rules['vehicle_boxes']['gun']=[4,1]
+        self.assertEqual(resupply(a,[0],rules,{},allow_empty=True),(0,a.parts))
+
+    def test_depleted_stack_beside_supplies_with_unspecified_size(self):
+        a=self.b.army
+        rules=dict(self.b.economy,vehicle_boxes={'gun':[9,6]},
+                   vehicle_ammo={'gun':{'round ap ammo':[39,'100'],'round he ammo':[20,'100']}},
+                   ammo_sizes={'round ap ammo':[3,1],'round he ammo':[3,1]})
+        a.parts[2]=('{Inventory 0x8000 {box {clear}{item "round" "ap" "ammo" 39 {cell 3 0}}'
+                    '{item "sandbag" {cell 3 1}}}}')
+        cost,parts=resupply(a,[0],rules,{},budget=Decimal('0.2'))
+        self.assertEqual(cost,Decimal('0.2'))
+        self.assertIn('{item "round" "he" "ammo" 1 {cell 0 0}}',parts[2])
+        a.parts=parts
+        cost,parts=resupply(a,[0],rules,{})
+        self.assertEqual(cost,Decimal('3.8'))
+        self.assertIn('{item "round" "he" "ammo" 20 {cell 0 0}}',parts[2])
+        self.assertIn('{item "sandbag" {cell 3 1}}',parts[2])
 
     def test_unsupported_fields_and_ambiguous_stacks(self):
         b=self.b

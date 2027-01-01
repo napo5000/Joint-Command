@@ -12,6 +12,7 @@ from PIL import Image, ImageTk, ImageEnhance
 from game_backdrop import soften
 from menu_motion import DURATION
 from army_builder import Builder, label, amount
+from replacement_crew import crew_for_row
 from campaign_labels import faction_names,mounted_flag
 from planner_theme import PlannerTheme
 from army_view import ArmyView, GRID, corners, contains, inset
@@ -388,7 +389,7 @@ class Planner(tk.Toplevel):
         if w<=12 or height<=0:
             return
         node=self.view.elements.get(key) if key else None
-        cost=isinstance(caption,tuple) and w>75
+        cost=isinstance(caption,(tuple,list)) and w>75
         size,color,font=button(a,node,(x,y,w,height),None if cost else caption or name,active,
                                stem=self.theme.button,edge='#80603c',scale=1.06,
                                labels=self.view.labels if key else None)
@@ -396,20 +397,24 @@ class Planner(tk.Toplevel):
             self.hit(x,y,w,height,name,fn)
         mid=y+height/2
         if cost:
-            price,currency,balance=caption
-            title=self.view.text(key,name).upper()+' ('
-            # Reserve the numeric price before fitting a localized button label.
-            available=w-53
+            prices=caption if isinstance(caption,list) else [caption]
+            title=('SELL' if name=='Sell' else self.view.text(key,name).upper())+' ('
+            # Fit the label around the MP and AP figures, even with wide mod prices.
+            icon=min(25,w/(len(prices)*6))
+            available=w-22-(icon+8)*len(prices)
             def width(text,limit):
                 return self.skin.face(text,font,max(8,a.u(size)),color,a.u(limit),False).width/a.s
-            digits=width(price,available*.5)
-            prefix=width(title,available-digits)
-            left=x+(w-46-prefix-digits)/2
-            end=left+prefix+2+digits
+            digits=[width(price,available*.65/len(prices)) for price,_,_ in prices]
+            prefix=width(title,available-sum(digits))
+            left=x+4+(available-sum(digits)-prefix)/2
             a.text(left,mid,title,size,color,font,'l',prefix,ellipsis=False)
-            a.text(end,mid,price,size,RED if balance<0 else color,font,'r',digits,ellipsis=False)
-            self.icon(a,currency,end+4,mid,25)
-            a.text(end+33,mid,')',size,color,font)
+            left+=prefix+2
+            for (price,currency,balance),length in zip(prices,digits):
+                left+=length
+                a.text(left,mid,price,size,RED if balance<0 else color,font,'r',length,ellipsis=False)
+                self.icon(a,currency,left+3,mid,icon)
+                left+=icon+8
+            a.text(left,mid,')',size,color,font)
 
     def icon(self,a,key,x,y,size=23):
         art=self.theme.icons.get(key) or self.theme.icons.get(key.removeprefix('stage_'))
@@ -647,9 +652,11 @@ class Planner(tk.Toplevel):
                 x,y,w,h=boxes['specs']
                 a.text(x+28,y+120,'Outside the current catalog',limit=w-40)
                 if b.army.rows[index][1]!=6:
-                    a.text(x+28,y+170,'Keep in reserve or release for no refund.',limit=w-40)
+                    a.text(x+28,y+170,'Keep in reserve or sell for no refund.',limit=w-40)
                     a.text(x+28,y+220,'Unknown CP is excluded from the total.',limit=w-40)
             return
+        if kind!='store' and unit['vehicles']:
+            unit=dict(unit,crew=crew_for_row(b,index))
         count=len(unit['crew'])+len(unit['vehicles'])
         ids=HEX.findall(b.army.rows[index][2]) if kind!='store' else []
         self.spec_rows=[]
@@ -893,33 +900,17 @@ class Planner(tk.Toplevel):
         if key:
             self.describe(key,kind,index)
         unit=b.units.get(key,{})
-        currency='sp' if 'sp' in unit else 'mp'
         buy=kind=='store' and key in self.known
         owned=kind in ('stage','army')
-        refund=None
-        if owned:
-            try:
-                refund=amount(b.refund(index))
-            except ValueError:
-                pass
         self.command('Research tree',self.tree)
         self.command('Recruit',self.recruit,buy,b.recruitment_cost(key) if buy else None)
-        self.command('Resupply all',lambda:self.resupply(True),bool(b.army.rows))
+        self.supply_button(True)
         if not self.testing:
             from squad_share import shareable
             self.command('Retry share' if b.sharing else 'Share unit',
                         lambda:self.owner.share_squad(self,index),b.sharing or (owned and shareable(b,index)))
-        if owned and (unit.get('vehicles') or any(
-                b.units.get(b.army.rows[i][0],{}).get('vehicles') for i in b.army.group(index))):
-            self.command('Repair',self.repair)
-        self.command('Resupply',lambda:self.resupply(False),owned)
-        if owned and b.releasable(index):
-            self.command('Release',self.release)
-        else:
-            self.command('Dismiss',self.dismiss,refund is not None,
-                        (refund,currency,0) if refund else None)
-        if owned and unit and DEAD in HEX.findall(b.army.rows[index][2]):
-            self.command('Reinforce',self.reinforce)
+        self.supply_button(False)
+        self.sell_button(index if owned else None)
         if kind=='army':
             self.command('Deploy',lambda:self.move(self.stage),bool(unit))
         self.command('Undeploy',lambda:self.move(0),owned and b.army.rows[index][1]!=0)
@@ -1602,13 +1593,31 @@ class Planner(tk.Toplevel):
         self.selected=('stage' if stage else 'army'),index
         self.refresh()
 
+    def sell_button(self,index):
+        b=self.model
+        caption=None
+        sell=self.dismiss
+        if index is not None:
+            key=b.army.rows[index][0]
+            currency='sp' if 'sp' in b.units.get(key,{}) else 'mp'
+            try:
+                credit=b.refund(index)
+                caption=('+'+amount(credit),currency,0)
+                if not credit and b.releasable(index):
+                    sell=self.release
+            except ValueError:
+                if b.releasable(index):
+                    caption=('+0',currency,0)
+                    sell=self.release
+        self.command('Sell',sell,caption is not None and not b.sharing,caption)
+
     def release(self):
         index=self.selected[1]
         title=self.title_for(self.model.army.rows[index][0])
-        prompt='Release '+title+' and its equipment for no refund?'
+        prompt='Sell '+title+' and its equipment for no refund?'
         if len(self.model.army.group(index))>1:
             prompt+='\nLinked units will remain in your army.'
-        if messagebox.askyesno('Release unit',prompt,parent=self,default=messagebox.NO):
+        if messagebox.askyesno('Sell unit',prompt,parent=self,default=messagebox.NO):
             self.model.release(index)
             self.clear_selection()
 
@@ -1616,8 +1625,8 @@ class Planner(tk.Toplevel):
         index=self.selected[1]
         if len(self.model.army.group(index))>1:
             title=self.title_for(self.model.army.rows[index][0])
-            prompt='Dismiss '+title+'?\nLinked units will be detached and stay in your army.'
-            if not messagebox.askyesno('Dismiss linked unit',prompt,parent=self,default=messagebox.NO):
+            prompt='Sell '+title+'?\nLinked units will be detached and stay in your army.'
+            if not messagebox.askyesno('Sell linked unit',prompt,parent=self,default=messagebox.NO):
                 return
         self.model.dismiss(index)
         self.clear_selection()
@@ -1628,27 +1637,48 @@ class Planner(tk.Toplevel):
         self.focus_part=self.hover_id=0
         self.refresh()
 
-    def reinforce(self):
-        index=self.selected[1]
-        cost=amount(self.model.reinforce(index))
-        if messagebox.askyesno('Reinforce','Replace missing personnel for '+cost+' MP?',parent=self):
-            self.model.reinforce(index,True)
-            self.refresh()
+    def supply_indices(self,all_units):
+        if all_units:
+            return tuple(range(len(self.model.army.rows)))
+        kind,index=self.selected
+        return (index,) if kind in ('army','stage') else ()
 
-    def repair(self):
-        indices=self.model.army.group(self.selected[1])
-        mp,ap=self.model.repair(indices)
-        prompt=f'Repair broken components for {amount(mp)} MP and {amount(ap)} AP?'
-        if messagebox.askyesno('Repair vehicle',prompt,parent=self):
-            self.model.repair(indices,True)
-            self.refresh()
+    def supply_button(self,all_units):
+        indices=self.supply_indices(all_units)
+        name='Resupply all' if all_units else 'Resupply'
+        b=self.model
+        # Redraws and selection changes reuse the same all-army quote.
+        if self.__dict__.get('quote_version')!=b.version:
+            self.quote_version=b.version
+            self.supply_quotes={}
+        try:
+            if indices not in self.supply_quotes:
+                issues=[]
+                quote=b.resupply(indices,issues=issues) if indices else (0,0)
+                self.supply_quotes[indices]=(quote,issues)
+            quote,issues=self.supply_quotes[indices]
+            prices=[(amount(cost),key,Decimal(b.info[key])-cost)
+                    for key,cost in zip(('mp','ap'),quote) if cost]
+            if issues and not prices:
+                prices=None
+        except ValueError:
+            # A click on an unpriced modded item explains the missing data.
+            prices=None
+        self.command(name,lambda:self.resupply(all_units),not b.sharing and prices!=[],prices or None)
 
     def resupply(self,all_units):
-        indices=range(len(self.model.army.rows)) if all_units else self.model.army.group(self.selected[1])
-        cost=amount(self.model.supplies(indices))
-        if messagebox.askyesno('Resupply','Top up infantry and vehicle ammunition for '+cost+' AP?',parent=self):
-            self.model.supplies(indices,True)
-            self.refresh()
+        indices=self.supply_indices(all_units)
+        issues=[]
+        spent=self.model.resupply(indices,apply=True,issues=issues)
+        if issues:
+            self.notice=('Partially resupplied. ' if any(spent) else '')+issues[0]
+        elif not any(spent):
+            self.notice='Not enough MP or AP for the next replacement, repair or round.'
+        elif any(self.model.resupply(indices,issues=[])):
+            summary=' and '.join(amount(cost)+' '+key for key,cost in zip(('MP','AP'),spent) if cost)
+            self.notice='Partially resupplied for '+summary+'.'
+        self.images.clear()
+        self.refresh()
 
     def undo(self):
         self.model.undo()

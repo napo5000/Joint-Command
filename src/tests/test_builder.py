@@ -250,7 +250,18 @@ class BuilderTests(unittest.TestCase):
             b.validate()
         with self.assertRaisesRegex(ValueError,'MP'):
             b.reinforce(0,True)
-        with self.assertRaisesRegex(ValueError,'missing members'):
+        credit=b.refund(0)
+        self.assertGreater(credit,0)
+        self.assertFalse(b.releasable(0))
+        b.dismiss(0)
+        self.assertEqual(Decimal(b.info['mp']),credit)
+        b.validate()
+        b.undo()
+        self.assertEqual(b.army.text(),before)
+        # Without a casualty price, retain the explicit no-refund escape hatch.
+        unit=b.units[self.rifle]
+        b.units[self.rifle]=dict(unit,crew_cost=[None,*unit['crew_cost'][1:]])
+        with self.assertRaisesRegex(ValueError,'sale price'):
             b.dismiss(0)
         editor=SimpleNamespace(model=b,selected=('army',0),title_for=str,clear_selection=lambda:None)
         with patch('planner.messagebox.askyesno',side_effect=(False,True)) as confirm:

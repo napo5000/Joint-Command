@@ -19,10 +19,9 @@ INTRINSIC = {
     'available_mp':(80,32), 'available_sp':(46,32), 'available_rp':(46,32),
     'available_ap':(80,32), 'available_cp':(83,32), 'available_stage_cp':(90,32),
     'btn_buy_reinforcements':(175,32), 'btn_open_research':(140,32),
-    'btn_resupply_all_veterans':(130,32), 'btn_resupply_veterans':(103,32),
+    'btn_resupply_all_veterans':(250,32), 'btn_resupply_veterans':(225,32),
     'btn_sell_veterans':(185,32), 'btn_unstage_veterans':(130,32),
-    'btn_stage_veterans':(110,32), 'jc_share':(144,32), 'jc_repair':(100,32),
-    'jc_reinforce':(122,32), 'jc_deploy':(110,32),
+    'btn_stage_veterans':(110,32), 'jc_share':(144,32), 'jc_deploy':(110,32),
     'unit_title':(360,52), 'entry_title':(860,48),
     'hint_stage':(280,45), 'hint_veterans':(280,45),
     'btn_save':(200,42), 'btn_start':(130,42), 'btn_open_progress':(130,42),
@@ -30,8 +29,8 @@ INTRINSIC = {
 ACTIONS = {
     'Research tree':'btn_open_research', 'Recruit':'btn_buy_reinforcements',
     'Resupply all':'btn_resupply_all_veterans', 'Resupply':'btn_resupply_veterans',
-    'Repair':'jc_repair', 'Reinforce':'jc_reinforce', 'Share unit':'jc_share',
-    'Retry share':'jc_share', 'Dismiss':'btn_sell_veterans', 'Release':'btn_sell_veterans',
+    'Share unit':'jc_share',
+    'Retry share':'jc_share', 'Sell':'btn_sell_veterans',
     'Undeploy':'btn_unstage_veterans', 'Deploy':'jc_deploy',
 }
 
@@ -65,7 +64,7 @@ def view(files,key):
 def _add_actions(root):
     """Place JC-only actions in the corresponding native action bar."""
     parents = {c:p for p in root.iter() for c in p}
-    for ref, additions in [('btn_resupply_all_veterans',['jc_reinforce','jc_share','jc_repair']),
+    for ref, additions in [('btn_resupply_all_veterans',['jc_share']),
                            ('btn_unstage_veterans',['jc_deploy'])]:
         btn = root.find(f'.//*[@id="{ref}"]')
         if btn is None:
@@ -227,9 +226,9 @@ class ArmyView:
         self.boxes.update(battles_played=(92,85,270,48),army_score=(92,140,275,48),
                           progress_bar=(363,99,3180,68),own_flag=(380,102,110,60),enemy_flag=(3400,102,110,60))
         for key,x in zip(('btn_open_research','btn_buy_reinforcements','btn_resupply_all_veterans',
-                          'jc_reinforce','jc_share','jc_repair','btn_resupply_veterans',
+                          'jc_share','btn_resupply_veterans',
                           'btn_sell_veterans','jc_deploy','btn_unstage_veterans'),
-                         (46,1235,1520,1730,2040,2340,2520,2690,2990,3590)):
+                         (46,1235,1520,1902,2345,2690,2990,3590)):
             self.boxes[key] = (x,1220,round(INTRINSIC[key][0]*SCALE),53)
         for key,x in zip(('mp','sp','rp','ap','cp','stage_cp'),(1184,1314,1444,2712,2918,3735)):
             self.counters[key] = (x-100,287,92,52)

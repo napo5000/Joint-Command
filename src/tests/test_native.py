@@ -120,6 +120,82 @@ class BridgeTests(TestCase):
         self.assertTrue(req.done)
         self.assertEqual(struct.unpack_from('<Q',self.memory,40)[0],0)
 
+    def pending_return(self):
+        req=self.launch()
+        req.update(self.win,self.menu)
+        self.status(8)
+        slot=self.save.path
+        self.save.write(slot.parent.parent,slot.stem,dict(self.save.info,playedGames='1'),self.save.army).replace(slot)
+        self.assertTrue(req.finish(Save(slot)))
+        return req
+
+    def test_delayed_game_frame_keeps_only_verified_return_leased(self):
+        req=self.pending_return()
+        start=req.return_deadline-bridge.RETURN_WAIT_MS
+        for elapsed in (3500,7000,10500):
+            with patch.object(bridge,'ticks',return_value=start+elapsed):
+                req.next_check=0
+                self.assertIsNone(req.update(self.win,self.menu))
+                self.assertEqual(bridge.read(self.memory,self.pid).action,3)
+                ticket,lease=struct.unpack_from('<QQ',self.memory,32)
+                self.assertEqual(ticket,req.ticket)
+                self.assertEqual(lease,start+elapsed+5000)
+        self.status(10)
+        req.next_check=0
+        self.assertEqual(req.update(self.win,self.menu)[0],10)
+        self.assertTrue(req.done)
+
+    def test_pending_return_timeout_does_not_extend_forever(self):
+        req=self.pending_return()
+        start=req.return_deadline-bridge.RETURN_WAIT_MS
+        for tick in range(start,req.return_deadline,4000):
+            with patch.object(bridge,'ticks',return_value=tick):
+                req.next_check=0
+                req.update(self.win,self.menu)
+        self.assertEqual(struct.unpack_from('<Q',self.memory,40)[0],req.return_deadline)
+        with patch.object(bridge,'ticks',return_value=req.return_deadline):
+            req.next_check=0
+            with self.assertRaisesRegex(ValueError,'main menu'):
+                req.update(self.win,self.menu)
+        self.assertEqual(struct.unpack_from('<Q',self.memory,40)[0],req.return_deadline)
+
+    def test_pending_return_never_renews_cancelled_or_invalid_request(self):
+        req=self.pending_return()
+        original=self.memory[:840]
+        now=req.return_deadline-bridge.RETURN_WAIT_MS+1000
+        for offset,value in ((40,bytes(8)),(40,struct.pack('<Q',now-1)),(32,bytes(8)),
+                             (12,struct.pack('<i',7)),(776,b'!')):
+            with self.subTest(offset=offset),patch.object(bridge,'ticks',return_value=now):
+                self.memory[:840]=original
+                self.memory[offset:offset+len(value)]=value
+                prior=self.memory[:840]
+                req.next_check=0
+                with self.assertRaisesRegex(ValueError,'main menu'):
+                    req.update(self.win,self.menu)
+                self.assertEqual(self.memory[:840],prior)
+        req.close()
+        req.update(self.win,self.menu)
+        self.assertEqual(struct.unpack_from('<Q',self.memory,40)[0],0)
+
+    def test_declined_return_has_distinct_guidance_from_declined_load(self):
+        req=self.launch()
+        req.update(self.win,self.menu)
+        lease=self.memory[40:48]
+        with patch.object(bridge,'ticks',return_value=bridge.ticks()+1000):
+            req.next_check=0
+            self.assertIsNone(req.update(self.win,self.menu))
+            self.assertEqual(self.memory[40:48],lease)
+        self.status(-2)
+        req.next_check=0
+        with self.assertRaisesRegex(ValueError,'load request'):
+            req.update(self.win,self.menu)
+        req.close()
+        req=self.pending_return()
+        self.status(-2)
+        req.next_check=0
+        with self.assertRaisesRegex(ValueError,'main menu'):
+            req.update(self.win,self.menu)
+
     def test_lease_cancellation_and_wrong_ticket(self):
         req=self.launch()
         req.update(self.win,self.menu)

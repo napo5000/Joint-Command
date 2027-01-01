@@ -2,7 +2,7 @@
 import os,hashlib,tempfile,shutil,json
 from decimal import Decimal
 import re
-from conquest import Save,blocks,check,read_state,refs
+from conquest import Save,blocks,check,read_state,refs,same_balance
 
 
 def fingerprint(path):
@@ -78,6 +78,32 @@ def _matches(local,meta):
 def _matches_path(path,meta):
     return (meta.get('slot')==path.name and
             meta.get('profile')==str(path.parent.resolve()))
+
+
+def battle_mods_match(current,state,meta,*,result=False):
+    """Recognize GoH's activation-order rewrite only in this round's host slot."""
+    from mod_stack import identity
+    expected=identity(meta.get('battle_mods',meta['shared'].get('mods')),ignore_capacity=result)
+    saved=identity(current.info.get('mods'),ignore_capacity=result)
+    if saved not in (expected,expected[::-1]):
+        return False
+    if saved==expected and meta.get('battle_mods'):
+        # A legacy assignment layer can be present only in the battle export.
+        return True
+    # A real reorder of two mods can look exactly like either representation.
+    # Use the profile as independent evidence. Without it keep strict matching.
+    profile=current.path.parent.parent
+    if (len(expected)<2 or meta.get('format')!=4 or not _matches(current,meta)
+            or current.path.parent.name.lower()!='campaign' or profile.parent.name.lower()!='profiles'
+            or not state.with_name('active').is_file()
+            or any(state.with_name(name).exists() for name in ('cancelled','returned.txt'))):
+        return saved==expected
+    from operation import active_mods
+    unknown=object()
+    active=active_mods(profile.parent.parent,profile.name,unknown=unknown)
+    if active is unknown:
+        return saved==expected
+    return identity(active,ignore_capacity=result)==expected[::-1]
 
 
 def _finish(state, change):
@@ -287,13 +313,12 @@ def confirm_result(current,state,*,source=None):
 
 def lobby_copy(current,state,meta):
     """GOH reserializes the combined army and rolls the seed on lobby creation."""
-    from conquest import same_setting
     if (meta.get('format')!=4 or not _matches(current,meta) or not current.info['seed'].isdigit()
             or current.digest==state.with_name('active').read_text()
             or current.info['name'].strip('"').casefold()!=meta['name'].casefold()
-            or any(not same_setting(k,current.info.get(k),meta.get('battle_mods',v) if k=='mods' else v)
-                   for k,v in meta['shared'].items() if k!='seed')
-            or any(k not in current.info or Decimal(current.info[k])!=Decimal(v) for k,v in meta['battle_start'].items())
+            or any(current.info.get(k)!=v for k,v in meta['shared'].items() if k not in ('seed','mods'))
+            or not battle_mods_match(current,state,meta)
+            or any(not same_balance(current.info.get(k),v) for k,v in meta['battle_start'].items())
             or [list(row) for row in current.army.rows]!=[row[:3] for row in meta['roster']]):
         return False
     export=state.with_name(state.parent.name.lower()+'.sav')
@@ -306,15 +331,26 @@ def lobby_copy(current,state,meta):
             and entities(prepared)==entities(current))
 
 
+def remember_lobby(current,state,meta):
+    """Keep player balances exact. Measure rewards from what GoH actually loaded."""
+    changes={}
+    if current.info['seed']!=meta['shared']['seed']:
+        changes['lobby_seed']=current.info['seed']
+    start={k:current.info[k] for k in meta['battle_start']}
+    if 'lobby_start' in meta or any(Decimal(val)!=Decimal(meta['battle_start'][k]) for k,val in start.items()):
+        changes['lobby_start']=start
+    if any(meta.get(k)!=v for k,v in changes.items()):
+        meta.update(changes)
+        atomic_json(state,meta)
+
+
 def verify_prepared(current,state):
     if current.digest==state.with_name('active').read_text():
         return True
     meta=json.loads(state.read_text(encoding='utf8'))
     if not lobby_copy(current,state,meta) or fingerprint(current.path)!=current.digest:
         return False
-    if current.info['seed']!=meta['shared']['seed'] and meta.get('lobby_seed')!=current.info['seed']:
-        meta['lobby_seed']=current.info['seed']
-        atomic_json(state,meta)
+    remember_lobby(current,state,meta)
     return True
 
 

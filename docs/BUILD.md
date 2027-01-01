@@ -1,6 +1,6 @@
 # Build Joint Command
 
-For a ready-to-play copy, [download the Windows ZIP](https://github.com/napo5000/Joint-Command/releases/download/v1.08/Joint-Command-1.08.zip).
+For a ready-to-play copy, [download the Windows ZIP](https://github.com/napo5000/Joint-Command/releases/download/v1.14/Joint-Command-1.14.zip).
 
 ## Windows build
 

@@ -89,36 +89,21 @@ def native_owners(state,army,reserve=None):
     return resolve_groups(state,army,result,reserve,uncertain,protected,extras)
 
 
-def _dismount_borrowed_crew(army,equipment,captures,originals):
-    """A temporary seat does not transfer a deployed squad with a captured hull."""
+def _dismount_borrowed_crew(army,equipment,captures,originals,owners):
+    """A temporary seat must not transfer another commander's deployed squad."""
     hulls={u for i in captures for u in refs(army.rows[i][2]) if u in equipment}
-    if not hulls:
+    if not equipment:
         return
-    soldiers={u for i in originals-captures for u in refs(army.rows[i][2]) if u not in equipment}
-    detached=set()
-    occupied=set()
-    parts=[]
-    for part in army.parts:
-        if part.startswith('{Link '):
-            units=refs(part)
-            targets=units & hulls
-            if targets and len(units)==2 and units & soldiers:
-                detached.update(targets)
-                continue
-            if units-equipment:
-                occupied.update(targets)
-        parts.append(part)
-    if not detached:
-        return
-    empty=detached-occupied
-    army.parts=[]
-    for part in parts:
-        if part.startswith('{Tags ') and refs(part) <= empty:
-            part=re.sub(r'\s+"\+garrisoned"','',part)
-            if '"' not in part:
-                continue
-        army.parts.append(part)
-    army.validate()
+    deployed={u:owners[i] for i in originals-captures for u in refs(army.rows[i][2])}
+    def borrowed(seat,hull):
+        # A recaptured friendly gun keeps its original tag and stage.
+        return seat in deployed and (hull in hulls or
+                (deployed.get(hull) is not None and deployed[seat] is not None
+                 and deployed[seat]!=deployed[hull]))
+    parts=army.dismounted(borrowed).parts
+    if parts!=army.parts:
+        army.parts=parts
+        army.validate()
 
 
 def resolve_groups(state,army,owners,reserve=None,uncertain=(),protected=(),extras=()):
@@ -131,7 +116,7 @@ def resolve_groups(state,army,owners,reserve=None,uncertain=(),protected=(),extr
         additions={i for i,(name,stage,_) in enumerate(army.rows)
                    if not stage or (name,stage) not in roster or i in extras}
         originals=(set(range(len(army.rows)))-additions) | set(protected)
-        _dismount_borrowed_crew(army,equipment,extras if state.get('native') else additions,originals)
+        _dismount_borrowed_crew(army,equipment,extras if state.get('native') else additions,originals,owners)
     for rows in army.groups():
         has_equipment=any(refs(army.rows[i][2]) & equipment for i in rows)
         new=any(i in extras or not army.rows[i][1] or state['format']==4 and

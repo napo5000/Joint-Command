@@ -21,6 +21,7 @@ class CampaignTests(TestCase):
         (home/'log/game.log').write_text('[00:00:04] Product: CALL TO ARMS - GATES OF HELL - v1.069.0 - standard x64\n')
         self.enterContext(patch.multiple(m,HOME=home,OUT=home/'out'))
         self.enterContext(patch.object(m,'game_started',return_value=None))
+        self.enterContext(patch('operation._running_since',return_value=None))
         self.enterContext(patch.object(m,'game_windows',return_value=[]))
         self.enterContext(patch.object(m,'persona',return_value='Ally'))
         self.enterContext(patch.object(m.Planner,'state'))
@@ -197,7 +198,7 @@ class CampaignTests(TestCase):
         self.assertIsNone(host.planner)
         host.open_host_planner()
         model=host.planner.model
-        self.assertEqual([Decimal(model.info[k]) for k in RESOURCES],[450,500,3,Decimal('1.5')])
+        self.assertEqual([Decimal(model.info[k]) for k in RESOURCES],[450,500,3,2])
         model.recruit('squad_sicherung_con(ger)',1)
         host_canvas=host.canvas
         host.finish_planning(host.planner,True)
