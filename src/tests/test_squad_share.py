@@ -58,8 +58,9 @@ class SquadTests(TestCase):
         self.assertFalse(dst.history or src.history)
         with self.assertRaises(ValueError):
             dst.recruit('usa_tank',0)
-        self.assertEqual(Builder(dst.draft,self.rules).used(),22)
+        self.assertEqual(Builder(dst.draft,self.rules).used(),12)
         dst.move(4,1)
+        self.assertEqual(dst.used(),22)
         self.rules['economy']['total']=60
         self.rules['economy']['caps']=[60]*5
         validate_pair(src.draft,dst.draft,self.rules)
@@ -167,13 +168,9 @@ class SquadTests(TestCase):
         self.assertEqual(self.confirm.call_args.args[1],'scout')
         event(b,a.net.out.get_nowait(),self.out)
         event(a,b.net.out.get_nowait(),self.out)
-        self.assertIn('Not enough army CP',a.planner.notice)
-        self.assertEqual(src.army.text(),before)
-        dst.economy['total']=14
-        send(a,a.planner,2,self.out)
-        event(b,a.net.out.get_nowait(),self.out)
-        event(a,b.net.out.get_nowait(),self.out)
-        self.assertEqual(dst.used(),14)
+        self.assertEqual(dst.used(),12)
+        with self.assertRaisesRegex(ValueError,'Army CP'):
+            dst.move(4,1)
         self.assertEqual(dst.army.rows[-1][:2],('scout',0))
         self.assertIn('boots',dst.army.text())
         self.assertNotIn(seat,src.army.parts)

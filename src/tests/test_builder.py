@@ -37,12 +37,27 @@ class BuilderTests(unittest.TestCase):
         key=draft.army.rows[-1][0]
         self.assertIn(key,rules['captures'])
         self.assertTrue(captured.units[key]['owned_only'])
-        self.assertEqual(captured.used(),rules['captures'][key]['cp'])
+        self.assertEqual(captured.used(),0)
+        self.assertEqual(captured.used(0),rules['captures'][key]['cp'])
         with self.assertRaisesRegex(ValueError,'unavailable'):
             captured.recruit(key,0)
         captured.move(0,1)
         validate_pair(captured.draft,captured.draft,rules)
         self.assertEqual(captured.used(1),rules['captures'][key]['cp'])
+
+    def test_full_deployment_can_recruit_to_reserve_and_swap_units(self):
+        b=self.b
+        b.economy=dict(b.economy,total=11)
+        b.recruit(self.rifle,1)
+        b.recruit(self.officer,0)
+        self.assertEqual((b.used(),b.used(0),b.info['mp']),(11,2,'1066'))
+        b.validate()
+        with self.assertRaisesRegex(ValueError,'Army CP'):
+            b.move(1,1)
+        b.move(0,0)
+        b.move(1,1)
+        self.assertEqual((b.used(),b.used(0)),(2,11))
+        b.validate()
 
     @classmethod
     def setUpClass(cls):

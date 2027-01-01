@@ -3,14 +3,11 @@ from functools import lru_cache
 import ctypes
 from concurrent.futures import ThreadPoolExecutor
 import random
-from app_paths import SCREENSHOTS
 from zipfile import BadZipFile, ZipFile
 from io import BytesIO
 from struct import unpack_from, iter_unpack
 from PIL import Image, ImageDraw, ImageFont
 
-UNIT_VIEW=(714,1289,2969,2035)
-RESOURCE_STRIP=(1312,300,2959,326)
 DC='pages/main/dynamic_campaign/'
 WHITE='#eee9e1'
 GOLD='#d4a96b'
@@ -52,7 +49,7 @@ class Typeface:
 
 
 class Skin:
-    def __init__(self,files):
+    def __init__(self,files,*,preload_fonts=True):
         self.files=files
         self.packs={}
         self.fonts={}
@@ -60,11 +57,11 @@ class Skin:
             path=files.layers[0]/'interface'/(name+'.pak')
             if path.exists():
                 self.packs[name]=ZipFile(path)
-        for name in (ACTION,CARD,BODY):
-            self.load_font(name)
+        if preload_fonts:
+            for name in (ACTION,CARD,BODY):
+                self.load_font(name)
         self.asset=lru_cache(200)(self.asset)
         self.face=lru_cache(900)(self.face)
-        self.capture=lru_cache(5)(self.capture)
 
     def read(self,path):
         key=path.replace('\\','/').lower().lstrip('/').removeprefix('interface/')
@@ -86,7 +83,7 @@ class Skin:
     def close(self):
         for archive in self.packs.values():
             archive.close()
-        for fn in (self.asset,self.face,self.capture):
+        for fn in (self.asset,self.face):
             fn.cache_clear()
 
     def asset(self,path):
@@ -95,19 +92,6 @@ class Skin:
             return Image.open(BytesIO(data)).convert('RGBA')
         except (KeyError,OSError,ValueError):
             return None
-
-    def capture(self,name):
-        # Only the empty panel material, control sprites and matching unit views
-        # are used. No recorded labels, balances or buttons drive the live UI.
-        path=next(SCREENSHOTS.glob('*/'+name+'.png'),None)
-        if path:
-            with Image.open(path) as src:
-                if path.parent.name=='packed' and name!='Army_Preparation (2)':
-                    return src.convert('RGB')
-                if src.size==(3840,2160):
-                    if name=='Army_Preparation (2)':
-                        return src.convert('RGB')
-                    return src.crop(UNIT_VIEW).convert('RGB')
 
     def face(self,text,style,size,color,width,ellipsis=True):
         font=self.load_font(style)

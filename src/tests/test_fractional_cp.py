@@ -35,14 +35,12 @@ class FractionalCPTests(TestCase):
             self.assertEqual(next(groups([(k,s) for k,s,_ in b.army.rows],rules,'a',{}))[1], '5/5')
             with self.assertRaisesRegex(ValueError, 'Stage CP'):
                 b.fits('tiny',1)
-            with self.assertRaisesRegex(ValueError, 'Army CP'):
-                b.fits('tiny',0)
+            b.fits('tiny',0)
         host.army.rows.append(('tiny',1,' 0xff01'))
         with self.assertRaisesRegex(ValueError, r'uses 5\.0001 CP'):
             validate_pair(host,guest,rules)
         host.army.rows[-1] = ('tiny',0,' 0xff01')
-        with self.assertRaisesRegex(ValueError, r'army uses 5\.0001 CP'):
-            validate_pair(host,guest,rules)
+        validate_pair(host,guest,rules)
         self.assertEqual(display_cp(1e-7),'0.0000001')
         self.assertEqual(display_cp(1.225),'1.225')
 
@@ -102,16 +100,15 @@ class FractionalCPTests(TestCase):
         src.move(5,1)
         self.assertEqual([r[1] for r in src.army.rows[-2:]],[0,1])
         self.assertEqual(src.used(1),Decimal('10.2'))
-        # The transfer only charges for the vehicle.
-        for total in (12.0999,12.1):
-            dst.economy['total'] = total
-            send(a,a.planner,4,fixture.out)
-            event(b,a.net.out.get_nowait(),fixture.out)
-            event(a,b.net.out.get_nowait(),fixture.out)
-            if total < 12.1:
-                self.assertIn('Not enough army CP',a.planner.notice)
-                self.assertEqual(len(dst.army.rows),4)
-        self.assertEqual(dst.used(),Decimal('12.1'))
+        # Reserve delivery succeeds, but deployment charges the exact cost.
+        dst.economy['total'] = 12.0999
+        send(a,a.planner,4,fixture.out)
+        event(b,a.net.out.get_nowait(),fixture.out)
+        event(a,b.net.out.get_nowait(),fixture.out)
+        self.assertEqual(dst.used(),12)
+        with self.assertRaisesRegex(ValueError,'Army CP'):
+            dst.move(4,1)
+        dst.economy['total'] = 12.1
         self.assertEqual(src.used(1),Decimal('10.2'))
         dst.economy['caps'][0] = 10.0999
         with self.assertRaisesRegex(ValueError,'Stage CP'):
@@ -120,4 +117,5 @@ class FractionalCPTests(TestCase):
         dst.economy['caps'][0] = 10.1
         dst.move(4,1)
         dst.validate()
+        self.assertEqual(dst.used(),Decimal('12.1'))
         self.assertEqual(dst.used(1),Decimal('10.1'))

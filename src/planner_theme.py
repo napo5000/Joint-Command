@@ -1,16 +1,48 @@
 """Mounted art and text styles used by the army overview."""
-from campaign_layout import resource,style_color
+from contextlib import closing
+from zipfile import BadZipFile
+from campaign_layout import read_view,resource,style_color
+from conquest import resource_keys
 from menu_material import artwork,popup_material,input_colors
-from xml.etree import ElementTree
 
 VIEW='layout/views/dynamiccampaignoverview.xml'
 
 
+def overview(files):
+    try:
+        return read_view(files,VIEW)
+    except (LookupError,ValueError,OSError,BadZipFile):
+        return None
+
+
+def resource_icons(skin,root,rules):
+    # A mod may use different images for army CP and deployment stage CP.
+    paths={}
+    if root is not None:
+        for group in root.iter('Children'):
+            for label,picture in zip(group,group[1:]):
+                key=label.get('id','')
+                if key.startswith('available_') and picture.tag=='PictureDialog' and resource(picture):
+                    paths[key[10:]]=resource(picture)
+    paths.setdefault('stage_cp',paths.get('cp','pages/main/resource_cp'))
+    return {key:artwork(skin,paths.get(key,'pages/main/resource_'+key))
+            for key in (*resource_keys(rules),'cp','stage_cp')}
+
+
+def lobby_icons(files,rules):
+    """Keep just the decoded icons when the lobby closes its game archives."""
+    from goh_ui import Skin
+    try:
+        with closing(Skin(files,preload_fonts=False)) as skin:
+            return resource_icons(skin,overview(files),rules)
+    except (OSError,BadZipFile):
+        return {}
+
+
 class PlannerTheme:
-    def __init__(self,skin):
+    def __init__(self,skin,rules=None):
         self.skin=skin
         self.colors={}
-        self.icons={}
         self.tabs='skin/game/button/stages'
         self.frame='skin/game/frame/window'
         self.top='skin/game/frame/window5'
@@ -19,24 +51,15 @@ class PlannerTheme:
         self.edge='#927552'
         self.fill='#181614'
         self.header=True
-        files=skin.files
-        if VIEW in files.files:
-            try:
-                raw=files.read(VIEW)
-                if len(raw)<=2_000_000 and b'<!DOCTYPE' not in raw.upper():
-                    self.layout(ElementTree.fromstring(raw))
-            except (ElementTree.ParseError,LookupError,ValueError,OSError,KeyError):
-                pass
+        root=overview(skin.files)
+        self.icons=resource_icons(skin,root,rules)
+        if root is not None:
+            self.layout(root)
         self.mounted=any(self.art(self.frame+'/'+part) is not None for part in ('client','header'))
         if self.mounted:
             self.fill,self.edge=input_colors(skin,self)
-        for key in ('mp','rp','sp','ap','cp','stage_cp'):
-            path=self.icons.get(key,'pages/main/resource_'+key.removeprefix('stage_'))
-            self.icons[key]=self.art(path)
 
     def layout(self,root):
-        for node in root.iter():
-            node.tag=node.tag.split('}')[-1]
         for node in root.iter():
             if node.tag=='FramedTabPanel' and node.get('id')=='reinforcements_tabs':
                 self.frame=resource(node) or self.frame
@@ -60,8 +83,6 @@ class PlannerTheme:
                 style=label.find('TextStyle')
                 if style is not None:
                     self.colors[key]=style_color(style.get('value',''),None)
-                if picture.get('resource'):
-                    self.icons[key]=picture.get('resource').lower().removeprefix('/interface/')
 
     def art(self,stem):
         return artwork(self.skin,stem,mounted_only=True)

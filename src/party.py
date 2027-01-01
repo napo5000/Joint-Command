@@ -427,7 +427,7 @@ def host_event(app,m,out,compatible,army_id):
         sync_ready(app)
         if app.preparing:
             cancel(app,'prepare')
-        if app.round_id:
+        if app.round_id and not app.returning_only():
             app.transfer.stop('A player disconnected. Assign remaining units manually in GOH.')
         app.error=f'Player {i+1} disconnected. Rejoin using the same code.'
     elif k=='connected' and not s.joined:

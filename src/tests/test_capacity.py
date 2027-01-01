@@ -64,8 +64,7 @@ class CapacityTests(TestCase):
             validate_pair(army('usa',('25',1),('1',1)),army('eng',('1',1),('70',0),('70',0),('60',0)),rules)
             with self.assertRaisesRegex(ValueError,'Host stage I.*26 CP'):
                 validate_pair(army('usa',('25',1),('1',1),('1',1)),self.guest,rules)
-            with self.assertRaisesRegex(ValueError,'Ally army.*201 CP'):
-                validate_pair(self.host,army('eng',('1',1),('1',0),('70',0),('70',0),('60',0)),rules)
+            validate_pair(self.host,army('eng',('1',1),('1',0),('70',0),('70',0),('60',0)),rules)
 
     def test_shares_use_the_party_count(self):
         self.rules['economy'].update(caps=[90,120,150,180,240],total=900)
@@ -84,12 +83,18 @@ class CapacityTests(TestCase):
                     with self.assertRaisesRegex(ValueError, f'{player} stage .*{cap+1} CP.*{cap} CP'):
                         validate_pair(host, ally, self.rules)
 
-    def test_total_counts_known_reserves_and_support(self):
-        for extra in (('1', 0), ('support', 6)):
-            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, 'Host army.*276 CP.*275 CP'):
-                validate_pair(army('usa', *self.full, extra), self.guest, self.rules)
-        with self.assertRaisesRegex(ValueError, 'Ally army.*276 CP.*275 CP'):
-            validate_pair(self.host, army('eng', *self.full, ('1', 0)), self.rules)
+    def test_only_numbered_stages_count_against_deployment_total(self):
+        rows = self.full + [('70', 0)]*10 + [('support', 6)]
+        host,guest = army('usa', *rows),army('eng', *rows)
+        self.rules['economy']['total']=500
+        self.assertFalse(host_warning(host,self.rules,None))
+        validate_pair(host,guest,self.rules)
+        self.rules['economy']['total']=498
+        self.rules['factions']['usa']['units']['officer']=dict(cp=-5,command_bonus=5)
+        with self.assertRaisesRegex(ValueError, 'Host deployed army.*250 CP.*249 CP'):
+            validate_pair(army('usa',*rows,('officer',0)),self.guest,self.rules)
+        with self.assertRaisesRegex(ValueError, 'Ally deployed army.*250 CP.*249 CP'):
+            validate_pair(self.host,guest,self.rules)
 
     def test_unpriced_capture_must_stay_in_reserve(self):
         validate_pair(army('usa', *self.full, ('capture', 0)), self.guest, self.rules)

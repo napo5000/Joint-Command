@@ -46,7 +46,7 @@ class PartyLobbyTests(TestCase):
 
     def report(self):
         return SimpleNamespace(number=1,survivors=2,before=None,after=dict(soldiers=2,equipment=1,xp='0',ranks={}),
-                               gains=dict.fromkeys(peer_card.KEYS,'3'),captures=[],changes=[])
+                               gains=dict.fromkeys(peer_card.resource_keys(self.app.rules),'3'),captures=[],changes=[])
 
     def test_invitations_and_resume(self):
         app=self.app

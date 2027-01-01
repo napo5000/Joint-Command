@@ -1,6 +1,6 @@
 JOINT COMMAND   |   Windows x64   |   Gates of Hell 1.069.0 (DirectX 11)
 
-For initial setup, close GoH, extract the ZIP and run Joint Command.exe on every PC. The host creates a campaign and shares the code. Friends choose Join, paste the code and pick a faction. Everyone opens Build Army and clicks Ready when finished. The host clicks Open GOH, picks a map and clicks Confirm. Joint Command invites Steam friends in your party automatically unless the host turns off Settings > Auto Steam invites. After the battle, finish the results screens. If GoH stays on Conquest, click Home. When your army is ready, click Open Joint Command and then Build Army.
+For initial setup, close GoH, extract the ZIP and run Joint Command.exe on every PC. The host creates a campaign and shares the code. Friends choose Join, paste the code and pick a faction. Everyone opens Build Army and clicks Ready when finished. The host clicks Open GOH, picks a map and clicks Confirm. Joint Command invites Steam friends in your party automatically unless the host turns off Settings > Auto Steam invites. After battle, leave GoH in front for automatic return. If needed, click Exit on the scoreboard and Home in Conquest. Disconnected players can reconnect to collect their rewards. When your army is ready, click Open Joint Command and then Build Army.
 
 Trying a mod? Everyone must apply the same mods in the same order in GoH, then close GoH before opening Joint Command. Start a new campaign for each mod set. Live multiplayer with mods is unverified.
 

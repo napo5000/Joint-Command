@@ -20,7 +20,6 @@ def prepare(kind,root,mods,files,size):
     skin=Skin(files)
     try:
         if kind=='Build Army':
-            skin.capture('Army_Preparation (2)')
             skin.asset('pages/main/1video_bkg.dds')
             files.names()
         else:

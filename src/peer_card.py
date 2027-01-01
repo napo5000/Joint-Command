@@ -5,10 +5,7 @@ from conquest_menu import INK, DIM, ACCENT, EDGE, RULE, PANEL
 from peer_profile import SIZE, display_name
 from capacity import display_points
 import re
-from functools import lru_cache
-from app_paths import SCREENSHOTS
-
-from conquest import RESOURCES as KEYS, resource_keys
+from conquest import resource_keys
 
 
 def amounts(info,rules=None):
@@ -17,26 +14,11 @@ def amounts(info,rules=None):
         return {k:str(info[k]) for k in keys}
 
 
-@lru_cache(maxsize=1)
-def icons():
-    from planner import SPRITES
-    from goh_ui import RESOURCE_STRIP
-    strip=SCREENSHOTS/'packed/resource-strip.png'
-    if strip.is_file():
-        x,y=RESOURCE_STRIP[:2]
-        with Image.open(strip) as image:
-            return {key:image.crop((l-x,t-y,r-x,b-y)) for key,(l,t,r,b) in SPRITES.items()}
-    path=next(SCREENSHOTS.glob('*/Army_Preparation (2).png'),None)
-    if path:
-        with Image.open(path) as image:
-            return {key:image.crop(SPRITES[key]) for key in (*KEYS,'cp')}
-    return {}
-
-
 def resource_icon(app,cell,key):
-    if key in icons():
+    image=app.resource_icons.get(key)
+    if image is not None:
         icon=tk.Label(cell,bg=cell['bg'],bd=0)
-        icon.photo=ImageTk.PhotoImage(icons()[key].resize((app.u(17),app.u(19)),Image.Resampling.LANCZOS),master=icon)
+        icon.photo=ImageTk.PhotoImage(image.resize((app.u(18),app.u(18)),Image.Resampling.LANCZOS),master=icon)
         icon.configure(image=icon.photo)
         icon.pack(side='left',padx=(0,app.u(5)))
 

@@ -91,10 +91,10 @@ class Builder:
         self.info['unlockedResearch']='\r\n\t\t'.join(filter(None,entries))
 
     def used(self,stage=None,omit=None):
-        """Count catalogued CP. Unpriced captures can be kept in reserve only."""
+        """Count a specific slot or the numbered stages sent into battle."""
         total=0
         for i,(key,wave,ids) in enumerate(self.army.rows):
-            if i==omit or stage is not None and stage!=wave:
+            if i==omit or (wave in (0,6) if stage is None else stage!=wave):
                 continue
             unit=self.units.get(key)
             if unit is None or wave==6 and 'sp' not in unit:
@@ -110,14 +110,12 @@ class Builder:
             check(stage in (0,6),'Place support in the star stage.')
             if stage:
                 check(within_cp(self.economy,self.used(6,omit)+cp,6),'Support CP limit exceeded.')
-            check(within_cp(self.economy,self.used(None,omit)+cp),'Army CP limit exceeded.')
             return
         check(0<=stage<=len(self.economy['caps']),'Select reserve or an available stage.')
         if stage:
             check(stage==1 or 'reinforcement_stage_'+str(stage) in self.known(),'Research this stage first.')
             check(within_cp(self.economy,self.used(stage,omit)+cp,stage),'Stage CP limit exceeded.')
-        if omit is None:
-            check(within_cp(self.economy,self.used()+cp),'Army CP limit exceeded.')
+            check(within_cp(self.economy,self.used(None,omit)+cp),'Army CP limit exceeded.')
 
     def new_entities(self,entries):
         scene=self.army.text()
@@ -225,8 +223,7 @@ class Builder:
             self._apply_restoration(price,0,self.army.parts,[(index,slots)])
         return price
 
-    def resupply(self,indices,apply=False,*,issues=None):
-        """Quote full restoration or buy affordable crew, repairs and rounds in one edit."""
+    def _restoration(self,indices,apply,issues):
         from maintenance import repair_parts,resupply
         indices=tuple(dict.fromkeys(indices))
         casualties=[]
@@ -253,7 +250,17 @@ class Builder:
         ammo,parts=resupply(repaired,indices,self.economy,self.ammo,allow_empty=True,
                             budget=supply-ap if apply else None)
         ap+=ammo
-        if apply and (mp or ap):
+        return (mp,ap),parts,casualties
+
+    def resupply_quote(self,indices,issues):
+        """None means no work. A zero price can still restore worn components."""
+        price,parts,casualties=self._restoration(indices,False,issues)
+        return price if casualties or parts!=self.army.parts else None
+
+    def resupply(self,indices,apply=False,*,issues=None):
+        """Quote full restoration or buy affordable crew, repairs and rounds in one edit."""
+        (mp,ap),parts,casualties=self._restoration(indices,apply,issues)
+        if apply and (casualties or parts!=self.army.parts):
             self._apply_restoration(mp,ap,parts,casualties)
         return mp,ap
 

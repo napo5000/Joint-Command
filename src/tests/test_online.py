@@ -468,6 +468,51 @@ class OnlineTests(TestCase):
         self.assertIsNone(self.host.returned)
         self.assertFalse(state.with_name('returned.txt').exists())
 
+    def test_offline_victory_commits_both_saves_then_delivers_on_reconnect(self):
+        req,state=self.end_native()
+        h=self.host
+        req.returning=False
+        req.last=(8,'Ally changed or unmatched - use manual transfer')
+        h.net.connected=False
+        h.event(dict(kind='lost',reason='Left the game'))
+        h.returned=h.detected=None
+        h.last_check=0
+        h.poll_results(20)
+        self.assertIsNotNone(h.returned)
+        h.poll_results(h.detected+4)
+        self.assertIsNotNone(h.waiting)
+        self.assertTrue(h.net.out.empty())
+        self.assertEqual(h.local.info['playedGames'],'1')
+        self.assertEqual(h.report.gains,dict(mp='6',ap='2',rp='1',sp='1'))
+        self.assertEqual(Save(h.waiting).info['mp'],'76.125')
+        self.assertFalse(state.with_name('delivered').exists())
+        # A restart should restore the reward preview, not pre-battle balances.
+        self.host=self.peer('host',Save(h.local.path))
+        self.guest=self.peer('guest',None)
+        self.connect()
+        self.assertEqual(self.host.balances['mp'],h.local.info['mp'])
+        self.assertEqual(self.host.report.gains,h.report.gains)
+        self.guest.auto_sync(1)
+        self.guest.auto_sync(3)
+        self.pipe(self.guest,self.host)
+        self.pipe(self.host,self.guest)
+        self.pipe(self.host,self.guest)
+        self.pipe(self.guest,self.host)
+        self.assertEqual(self.guest.local.info['mp'],'76.125')
+        self.assertTrue(state.with_name('delivered').exists())
+
+    def test_receipt_retry_is_automatic_and_does_not_repeat_the_reward(self):
+        packet=self.finish()
+        before=self.guest.local.digest
+        self.guest.net.out.get_nowait()  # Simulate a dropped receipt.
+        self.host.poll_results(self.host.next_delivery-1)
+        self.assertTrue(self.host.net.out.empty())
+        self.host.poll_results(self.host.next_delivery+1)
+        self.assertEqual(self.pipe(self.host,self.guest),packet)
+        self.assertEqual(self.guest.local.digest,before)
+        self.pipe(self.guest,self.host)
+        self.assertIsNone(self.host.waiting)
+
     def test_new_seed_between_polls_keeps_home_request_and_prompts_after_sync(self):
         host,guest=self.host,self.guest
         host.native_enabled=True

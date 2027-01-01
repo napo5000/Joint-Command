@@ -140,36 +140,34 @@ def _validate(players,rules,commanders=None):
             raise ValueError(f'{player} faction {faction} is missing from the host catalog.')
         units = rules['factions'][faction]['units']
         stages = [0] * len(limits['caps'])
-        total = 0
         for name, stage, ids in save.army.rows:
             if not 0 <= stage <= 6:
                 raise ValueError(f'{player} unit {name} is in an unsupported stage.')
             if len(stages) < stage < 6:
                 raise ValueError(f'{player} stage {_STAGES[stage-1]} is unavailable. Move {name} to reserve.')
-            if 1 <= stage <= 5 and not refs(ids):
+            # Only numbered stages are exported by conquest.join. A reserve
+            # officer must not give deployed units a CP discount either.
+            if stage in (0, 6):
+                continue
+            if not refs(ids):
                 raise ValueError(f'{player} unit {name} has no survivors. Reinforce it or move it to reserve.')
             unit = units.get(name) or shared_unit(rules,name)
-            if unit and unit.get('offmap') and 1 <= stage <= 5:
+            if unit and unit.get('offmap'):
                 raise ValueError(f'{player} unit {name} is an off-map action. Move it to reserve.')
             if unit is None and player=='Host':
                 costs=rules.get('host_cp',{}).get(faction,{})
                 if name in costs:
                     unit={'cp':costs[name]}
             if unit is None:
-                # Reserves and special call-ins stay out of the combined battle.
-                if stage in (0, 6):
-                    continue
                 raise ValueError(f'{player} stage {_STAGES[stage-1]} has unknown CP for {name}. '
                                  'Move it to reserve before preparing co-op.')
-            cp = unit_cp(unit, f'{player} unit {name}')
-            total += cp
-            if 1 <= stage <= 5:
-                stages[stage-1] += cp
+            stages[stage-1] += unit_cp(unit, f'{player} unit {name}')
         for stage, (used, cap) in enumerate(zip(stages, limits['caps'], strict=True), 1):
             label = _STAGES[stage-1]
             if not within_cp(limits, used, stage):
                 raise ValueError(f'{player} stage {label} uses {display_cp(used)} CP. The limit is {display_points(cap)} CP. '
                                  'Move units to another stage or reserve.')
+        total = sum(stages)
         if not within_cp(limits, total):
-            raise ValueError(f'{player} army uses {display_cp(total)} CP including reserves. '
-                             f"The limit is {display_points(limits['total'])} CP. Dismiss units to free up CP.")
+            raise ValueError(f'{player} deployed army uses {display_cp(total)} CP. '
+                             f"The limit is {display_points(limits['total'])} CP. Move units to reserve.")

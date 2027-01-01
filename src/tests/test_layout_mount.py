@@ -1,14 +1,17 @@
 """Interface layouts use the same effective layer in every campaign screen."""
 from contextlib import closing
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from zipfile import ZipFile
+from PIL import Image
 
 from campaign_layout import read_view
 from catalog import Resources
 from goh_ui import Skin
 from mod_stack import save_stack
+from planner_theme import lobby_icons
 
 
 PAGE='layout/pagedynamiccampaign.xml'
@@ -37,6 +40,27 @@ class LayoutMountTests(TestCase):
                 self.assertEqual(set(files.files),set(VIEWS))
                 for key in VIEWS:
                     self.assertEqual(read_view(files,key).tag,'Base')
+
+    def test_lobby_keeps_decoded_base_and_mod_icons_after_archives_close(self):
+        def tile(color):
+            stream=BytesIO()
+            Image.new('RGBA',(15,15),color).save(stream,'PNG')
+            return stream.getvalue()
+        with ZipFile(self.root/'resource/interface/pages.pak','w') as pack:
+            pack.writestr('pages/main/resource_mp.png',tile('red'))
+            pack.writestr('pages/main/resource_cp.png',tile('green'))
+        (self.first/'interface'/OVERVIEW).write_text(
+            '<Layout xmlns="game"><Children><StaticText id="available_mp"/>'
+            '<PictureDialog><Resource value="/interface/skin/game/custom/mp"/></PictureDialog>'
+            '</Children></Layout>')
+        with ZipFile(self.first/'ui.pak','w') as pack:
+            pack.writestr('interface/skin/game/custom/mp.png',tile('blue'))
+        for mods,color in [(None,(255,0,0)),(save_stack('"First"'),(0,0,255))]:
+            with closing(Resources(self.root,mods)) as files:
+                icons=lobby_icons(files,None)
+            self.assertEqual(icons['mp'].getpixel((0,0))[:3],color)
+            self.assertEqual(icons['stage_cp'].getpixel((0,0))[:3],(0,128,0))
+            self.assertIsNone(icons['sp'])
 
     def test_nested_pack_loose_replacement_and_masks(self):
         with ZipFile(self.first/'interface/layout/views/patch.pak','w') as pack:

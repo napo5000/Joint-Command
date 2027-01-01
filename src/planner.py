@@ -27,14 +27,6 @@ import math
 from goh_ui import ui_sound,Skin, Surface, DC, WHITE, GOLD, GRAY, EDGE, RED, ACTION, CARD, BODY
 
 STAGES=['Reserve','I','II','III','IV','V','★']
-VIEWS={('single_officer(ger)',None):'Army_Preparation (3)',
-       ('single_officer(ger)',0):'Army_Preparation (3)',
-       ('squad_sicherung_con(ger)',None):'Army_Preparation (1)',
-       ('squad_sicherung_con(ger)',0):'Stages_and_Catalog (2)',
-       ('80mm_sgrw34_mortar_barrage',None):'Support_Mortar_Staged',
-       ('80mm_sgrw34_mortar_barrage',0):'Support_Mortar_Staged'}
-SPRITES={'mp':(1312,300,1335,326),'rp':(1468,300,1488,326),
-         'sp':(1383,300,1407,326),'cp':(2938,300,2959,326),'ap':(2815,300,2835,326)}
 
 
 def warm_builder(root):
@@ -103,7 +95,7 @@ class Planner(tk.Toplevel):
         self.model=Builder(local,rules,testing)
         self.names={key.lower():value for key,value in files.names().items()}
         self.skin=prepared or Skin(files)
-        self.theme=PlannerTheme(self.skin)
+        self.theme=PlannerTheme(self.skin,rules)
         self.view=ArmyView(files,self.skin)
         self.soldier_stats=SoldierStats(files)
         self.equipment=None
@@ -423,12 +415,7 @@ class Planner(tk.Toplevel):
             w,h=art.width*factor,art.height*factor
             a.picture(art,x+(size-w)/2,y-h/2,w,h)
             return
-        key=key.removeprefix('stage_')
-        ref=self.skin.capture('Army_Preparation (2)')
-        if ref and key in SPRITES:
-            a.picture(ref.crop(SPRITES[key]),x,y-size/2,size,size)
-        else:
-            a.text(x,y,key.upper(),14)
+        a.text(x,y,key.removeprefix('stage_').upper(),14)
 
     def research_over_budget(self,key):
         if self.pending is None:
@@ -589,7 +576,7 @@ class Planner(tk.Toplevel):
                 cap=(b.economy['total'] if stage is None else b.economy['special'] if stage==6
                      else caps[stage-1] if stage<=len(caps) else None)
                 used=display_cp(b.used(stage))
-                if any(k not in b.units and s!=6 and stage in (None,s) for k,s,_ in b.army.rows):
+                if any(k not in b.units and 1<=s<=5 and stage in (None,s) for k,s,_ in b.army.rows):
                     used+='+?'
                 text=used+'/'+(display_points(cap) if cap is not None else '-')
             elif key in b.info:
@@ -683,7 +670,9 @@ class Planner(tk.Toplevel):
             a.picture(art,mx+16,y,54,38)
             a.text(mx+80,y+19,title+('   Missing' if dead else ''),19,RED if dead else WHITE,BODY,'l',mw-110)
             self.hit(mx+14,y,mw-55,39,'Member '+str(i),lambda pos=i:self.choose_member(pos))
-        view=VIEWS.get((key,self.member))
+        if not members:
+            # Support call-ins can have a unit card but no model or crew.
+            members.append((self.title_for(key),None,'',False))
         if pw>48 and ph>48 and subjects and (self.member is None or self.member in self.positions) and self.preview(tuple(subjects)):
             self.caption=members[self.member or 0][0].upper() if self.member is not None or len(members)==1 else ''
             if self.focus_part and (item:=focus_item(self.subjects,self.focus_slot,self.focus_part)):
@@ -692,10 +681,8 @@ class Planner(tk.Toplevel):
                 a.text(px+40,py+ph-80,self.caption,34,GOLD,ACTION,'l',max(1,pw-80))
             self.preview_visible=True
             self.hit(px,py,pw,ph,'preview',None,'Click to focus · Drag to orbit · Right-drag to pan · Wheel to zoom')
-        elif pw and ph and view and len(self.files.layers)==1 and DEAD not in ids and (picture:=self.skin.capture(view)):
-            a.picture(picture,px,py,pw,ph)
         elif pw>48 and ph>48:
-            art=unit.get('icon')
+            art=unit.get('icon') or self.files.icon(key,crew=unit['crew'])
             default=self.skin.asset(art[0]) if art else None
             shown=members if self.member is None and not unit['vehicle'] else [members[self.member or 0]]
             step=min(455,(pw-40)/max(1,len(shown)))
@@ -1654,12 +1641,14 @@ class Planner(tk.Toplevel):
         try:
             if indices not in self.supply_quotes:
                 issues=[]
-                quote=b.resupply(indices,issues=issues) if indices else (0,0)
+                quote=b.resupply_quote(indices,issues) if indices else None
                 self.supply_quotes[indices]=(quote,issues)
             quote,issues=self.supply_quotes[indices]
             prices=[(amount(cost),key,Decimal(b.info[key])-cost)
-                    for key,cost in zip(('mp','ap'),quote) if cost]
-            if issues and not prices:
+                    for key,cost in zip(('mp','ap'),quote or ()) if cost]
+            if quote is not None and not prices:
+                prices=[('0','mp',Decimal(b.info['mp']))]
+            elif issues and not prices:
                 prices=None
         except ValueError:
             # A click on an unpriced modded item explains the missing data.
@@ -1669,14 +1658,17 @@ class Planner(tk.Toplevel):
     def resupply(self,all_units):
         indices=self.supply_indices(all_units)
         issues=[]
+        before=self.model.version
         spent=self.model.resupply(indices,apply=True,issues=issues)
         if issues:
-            self.notice=('Partially resupplied. ' if any(spent) else '')+issues[0]
-        elif not any(spent):
+            self.notice=('Partially resupplied. ' if self.model.version!=before else '')+issues[0]
+        elif self.model.version==before:
             self.notice='Not enough MP or AP for the next replacement, repair or round.'
         elif any(self.model.resupply(indices,issues=[])):
             summary=' and '.join(amount(cost)+' '+key for key,cost in zip(('MP','AP'),spent) if cost)
-            self.notice='Partially resupplied for '+summary+'.'
+            self.notice='Partially resupplied'+(' for '+summary if summary else '')+'.'
+        else:
+            self.notice='Resupplied.' if any(spent) else 'Repaired at no extra cost.'
         self.images.clear()
         self.refresh()
 

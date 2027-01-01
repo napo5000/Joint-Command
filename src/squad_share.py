@@ -6,7 +6,7 @@ import re
 import uuid
 from share_panel import confirm
 
-from capacity import shared_unit, unit_cp, within_cp
+from capacity import shared_unit, unit_cp
 from conquest import Army, check, refs
 from slots import atomic_json,fingerprint
 
@@ -55,7 +55,6 @@ def contents(rules,squad,*,resuming=False):
           'Select a single squad or vehicle to share.')
     equipment=squad.equipment()
     specs={}
-    cost=0
     for key,stage,ids in squad.rows:
         check(stage==0 and refs(ids),'Only complete reserve groups can be shared.')
         unit=shared_unit(rules,key)
@@ -63,9 +62,9 @@ def contents(rules,squad,*,resuming=False):
             check(equipment and all(key not in f['units'] for f in rules['factions'].values()),
                   'Cannot share this squad with the active mods.')
         else:
-            cost+=unit_cp(unit,key)
+            unit_cp(unit,key)  # Validate catalog data even though delivery is to reserve.
         specs[key]=unit
-    return specs,cost
+    return specs
 
 
 def shareable(builder,index):
@@ -94,7 +93,7 @@ def send(app,p,index,out):
         check(shareable(b,index),'Cannot share this squad with the active mods.')
         before=signature(b.army)
         squad,kept=split_share(b.army,index)
-        specs,_=contents(app.rules,squad)
+        specs=contents(app.rules,squad)
         names=' + '.join(p.title_for(key) for key in specs)
         selected=confirm(p,names)
         if selected is None or selected is False:
@@ -157,8 +156,7 @@ def deliver(app,p,packet,receipt):
     scene=packet.get('scene')
     check(isinstance(scene,str) and len(scene)<=2**20,'Invalid squad.')
     squad=Army(scene)
-    specs,cost=contents(app.rules,squad,resuming=saved is not None)
-    check(within_cp(b.economy,b.used()+cost),'Not enough army CP.')
+    specs=contents(app.rules,squad,resuming=saved is not None)
     merged=b.army.combine(squad)
     if saved is not None:
         check(signature(merged)==saved['after'],'The pending squad changed. Retry the original transfer.')

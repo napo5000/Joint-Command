@@ -388,8 +388,10 @@ def join_party(host, guests, parent, *, rules, revisions, grant, orders='',nativ
     from joint_orders import clear,register
     from debrief import roster_stats
     from evacuation import recover, recover_legacy
+    from maintenance import finish_repairs
     players[0]['roster_stats']=roster_stats(host.army)
     clear(combined)
+    combined.parts=finish_repairs(combined.parts)
     recover(combined)
     recover_legacy(combined, parent, host.info, preparing=True)
     info = host.info.copy()

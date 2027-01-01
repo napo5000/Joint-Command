@@ -5,7 +5,6 @@ from PIL import Image, ImageTk
 from army_builder import label
 from capacity import shared_unit, display_cp, display_points, unit_cp
 from conquest_menu import ACCENT, EDGE, INK, PANEL
-from peer_card import icons
 from planner import STAGES
 
 
@@ -269,8 +268,9 @@ class Roster(UnitGrid):
         if not app.resources:
             self.photos,self.names=app.__dict__.get('round_art',{}).get(self.seat,({},{}))
         u,c=app.u,self.c
-        self.helmet=ImageTk.PhotoImage(icons()['cp'].resize((u(20),u(22)),Image.Resampling.LANCZOS),
-                                       master=c) if 'cp' in icons() else None
+        helmet=app.resource_icons.get('stage_cp') or app.resource_icons.get('cp')
+        self.helmet=ImageTk.PhotoImage(helmet.resize((u(21),u(21)),Image.Resampling.LANCZOS),
+                                       master=c) if helmet else None
         self.refresh()
 
     def refresh(self):

@@ -13,7 +13,7 @@ RULES="""{Standard {ResupplyCost {Human {Weight 1 AP}}
 TRACK='{Component "trackleft" {State broken} {Health 0}}'
 BODY='{Component "body" {State broken} {Health 0} {HealthBroken 2423.24}}'
 KEEP=('{Component "shield" {State destroyed} {Health 0}}'
-      '{Component "engine" {HealthBroken 123}}{Armor {wounds {damage "trackleft" 1 1}}}'
+      '{Component "engine" {HealthBroken 123}}{Armor {wounds {damage "shield" 1 1}}}'
       '{Weaponry {State {Bullets 0}}}{FuelBag {Remain 0.5}}')
 SHELL='{item "bulletger_37" "aphe" "ammo" 21 {cell 1 2}}'
 BOX='{Inventory 0x8000 {box {clear}'+SHELL+'{item "trophy" 1 {cell 2 2}}}}'
@@ -58,7 +58,7 @@ class MaintenanceTests(unittest.TestCase):
         b.army.parts[0]='{Entity "gun" 0x8000 {CapturedByUser}'+broken+'{Component "body" {Health 40.0157}}}'
         before=b.army.text()
         self.assertEqual(b.repair([0],True),(Decimal('3.6'),Decimal('1.8')))
-        self.assertEqual(b.army.text(),before.replace(broken,''))
+        self.assertEqual(b.army.text(),before.replace(broken,'').replace('{Component "body" {Health 40.0157}}',''))
         self.assertEqual((b.info['mp'],b.info['ap']),('116.4','3.2'))
         b.undo()
         self.assertEqual(b.army.text(),before)
@@ -136,7 +136,7 @@ class MaintenanceTests(unittest.TestCase):
     def test_default_ammo_and_intact_gun_can_still_need_crew(self):
         b=self.b
         b.army.rows=[('gun',0,' 0x8000 0xffffffff 0xffffffff')]
-        b.army.parts=['{Entity "gun" 0x8000 {CapturedByUser}{Component "wheel" {Health 90}}}']
+        b.army.parts=['{Entity "gun" 0x8000 {CapturedByUser}}']
         before=b.army.parts.copy()
         self.assertEqual(resupply(b.army,[0],b.economy,b.ammo,allow_empty=True),(0,before))
         self.assertEqual(repair_parts(b.army,[0],b.economy,allow_empty=True),((0,0),before))

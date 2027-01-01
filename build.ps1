@@ -5,12 +5,12 @@ param(
 
 $ErrorActionPreference = "Stop"
 $work = [IO.Path]::GetFullPath($Output)
+[IO.Directory]::CreateDirectory($work) | Out-Null
 $pythonPath = (Get-Command $Python -CommandType Application).Source
 $previousCache = $env:PYINSTALLER_CONFIG_DIR
 Push-Location $PSScriptRoot
 try {
     $env:PYINSTALLER_CONFIG_DIR = Join-Path $work "cache"
-    $views = Join-Path $work "builder-views"
     $dist = Join-Path $work "dist"
     $version = & $pythonPath -B src/app_version.py
     if ($LASTEXITCODE -or $version -notmatch '^\d+\.\d+$') {
@@ -23,8 +23,6 @@ try {
         throw "Runtime DLL does not match src/native_release.py. See native/README.md."
     }
 
-    & $pythonPath -B src/pack_views.py $views
-    if ($LASTEXITCODE) { throw "Could not prepare army views" }
     # Windows requires four integers, but the display strings keep leading zeros.
     $numbers = [version]$version
     $fixed = "($($numbers.Major), $($numbers.Minor), 0, 0)"
@@ -51,7 +49,6 @@ VSVersionInfo(
         "--add-data", "$PSScriptRoot\src\campaign_names.txt;.",
         "--add-data", "$PSScriptRoot\$runtime;Runtime",
         "--add-data", "$PSScriptRoot\Runtime\THIRD-PARTY.txt;Runtime",
-        "--add-data", "$views;GOH_References/Screenshots/packed",
         "--exclude-module", "winrt", "--exclude-module", "cv2",
         "--exclude-module", "handoff", "--exclude-module", "transfer",
         "--collect-all", "glcontext", "--collect-all", "moderngl", "--collect-all", "_soundfile_data",

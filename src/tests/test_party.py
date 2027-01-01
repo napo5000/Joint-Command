@@ -317,6 +317,42 @@ class PartyTests(unittest.TestCase):
     def test_three(self):
         self.round(3)
 
+    def test_absent_player_does_not_hold_up_connected_players(self):
+        h=self.lobby(3)
+        _,a,b=self.apps
+        for player in self.apps:
+            self.ready(player)
+        self.drain(lambda:h.net.complete and not any(g.syncing for g in self.apps))
+        session=(1,2,'100')
+        h.read_game=lambda:GameState(True,None,10,-1,session)
+        h.prepare()
+        self.drain(lambda:h.reload_pending)
+        h.read_game=lambda:GameState(False,('Friends',h.local.path),30,10,session)
+        h.check_reload()
+        self.drain(lambda:a.round_id and b.round_id)
+        b.leave()
+        self.drain(lambda:not h.net.complete)
+        current=Save(h.local.path)
+        current.info.update(playedGames='1',mp=str(Decimal(current.info['mp'])+120))
+        current.write(self.root,'Friends',current.info,current.army).replace(h.local.path)
+        h.read_game=lambda:GameState(True,None,40,-1,session)
+        h.last_check=0
+        h.poll_results(time.monotonic())
+        self.assertTrue(h.returned)
+        h.poll_results(h.detected+4)
+        self.drain(lambda:h.record.with_name('delivered-1').exists())
+        self.assertEqual(h.report.gains['mp'],'40')
+        self.assertEqual(a.report.gains['mp'],'40')
+        self.assertTrue(h.waiting)
+        b.code.set(h.invite)
+        b.connect()
+        self.drain(lambda:b.recovery)
+        b.auto_sync(100)
+        b.auto_sync(103)
+        self.drain(lambda:not h.waiting)
+        self.assertEqual(b.report.gains['mp'],'40')
+        self.assertEqual(b.local.info['playedGames'],'1')
+
     def test_four(self):
         self.round(4)
 

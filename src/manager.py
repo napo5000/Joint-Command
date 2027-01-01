@@ -16,6 +16,7 @@ import settings
 import debrief
 import debrief_view
 import return_prompt
+import battle_exit
 import campaign_setup
 import squad_share
 from detection import game_state
@@ -33,6 +34,7 @@ import menu_warmup
 from catalog import Resources, catalog, digest
 from operation import check_mods, ModMismatch
 from planner import Planner
+from planner_theme import lobby_icons
 from slots import prepare_slot, publish_new, active, restore, fingerprint, complete_return, reconcile, verify_prepared, atomic_json, resolve_campaign, confirm_result
 from capacity import online_rules, validate_pair, host_warning
 from conquest import return_plan
@@ -98,11 +100,12 @@ def pending(folder, exact=None):
             battle=Save(path)
             confirm_result(battle,state)
             return battle,state
-        except ValueError:
+        except (BadZipFile, FileNotFoundError, PermissionError):
+            # GoH can be replacing the archive. Retry on the next poll.
+            continue
+        except Exception:
             if exact:
                 raise
-        except Exception:
-            continue
 
 
 class Manager(tk.Tk):
@@ -119,6 +122,8 @@ class Manager(tk.Tk):
     prompted_report=None
     detected=None
     next_return_check=0
+    next_delivery=0
+    exit_watch=None
     reviewing=False
     native_enabled=False
     sandbox=False
@@ -196,6 +201,7 @@ class Manager(tk.Tk):
         self.syncing=0
         self.connecting=False
         self.planner=self.rules=self.resources=self.rules_key=None
+        self.resource_icons={}
         self.test_army=None
         self.factions={}
         self.faction=tk.StringVar(self)
@@ -292,7 +298,9 @@ class Manager(tk.Tk):
         self.page=page
         self.render()
 
-    def release_for_battle(self):
+    def release_for_battle(self,completed=False):
+        if not self.sandbox and self.round_id and not completed:
+            self.exit_watch=battle_exit.Watch(HOME,self.round_id)
         # Retain the synchronized rules and save metadata for verification and return.
         if self.planner or not self.resources:
             return
@@ -306,7 +314,6 @@ class Manager(tk.Tk):
         self.assets_released=True
         game_backdrop.backdrop.cache_clear()
         sound_samples.cache_clear()
-        peer_card.icons.cache_clear()
         self.after_idle(gc.collect)
 
     def render(self):
@@ -487,11 +494,11 @@ class Manager(tk.Tk):
                 self.button(toolbar,'Continue',lambda:self.campaign_dialog(True),side='right')
         self.roster_views=()
         actions=root
+        if self.report and (self.net.connected or self.waiting):
+            from party_lobby import scrollbar
+            scrollbar(self)
+            debrief_view.panel(self,root,self.report)
         if self.net.connected:
-            if self.report:
-                from party_lobby import scrollbar
-                scrollbar(self)
-                debrief_view.panel(self,root,self.report)
             actions=self.frame(root,fill='x')
             show_rosters=self.rules and self.snapshot and not (self.waiting or self.returned)
             peer_card.cards(self,root,show_rosters)
@@ -681,12 +688,14 @@ class Manager(tk.Tk):
                     rules['gameplay']=files.gameplay_id
                 if online:
                     rules=online_rules(rules,self.party_size)
+                icons=lobby_icons(files,rules)
             finally:
                 files.close()
             if self.resources:
                 self.resources.close()
             self.assets_released=False
             self.resources,self.rules,self.rules_key=files,rules,key
+            self.resource_icons=icons
             self.faction_labels=labels
             self.host_cp=host_cp
             self.host_units=host_units
@@ -710,6 +719,7 @@ class Manager(tk.Tk):
             self.commanders.set(2)
 
     def switch(self,role):
+        self.exit_watch=None
         return_prompt.dismiss(self)
         self.reset_party()
         self.report=None
@@ -724,6 +734,7 @@ class Manager(tk.Tk):
         self.render()
 
     def leave(self):
+        self.exit_watch=None
         return_prompt.dismiss(self)
         self.reset_party()
         if self.campaign_page:
@@ -1099,10 +1110,13 @@ class Manager(tk.Tk):
         if state:
             meta=json.loads(state.read_text(encoding='utf8'))
             party.check_size(meta,self.party_size)
-            personal=meta['players'][0]['personal']
-            self.balances=peer_card.amounts(personal,self.rules)
-            self.local_stages=tuple((k,s) for k,s,_ in debrief.host_rows(meta))
-            self.local_unlocks=ally_roster.unlocked_info(personal)
+            if self.waiting:
+                self.return_preview(meta)
+            else:
+                personal=meta['players'][0]['personal']
+                self.balances=peer_card.amounts(personal,self.rules)
+                self.local_stages=tuple((k,s) for k,s,_ in debrief.host_rows(meta))
+                self.local_unlocks=ally_roster.unlocked_info(personal)
             packet.update(battle=state.parent.name,revision=meta.get('revision'),**self.host_preview())
             if self.waiting and self.party_size==2:
                 self.return_id=result_id(Save(self.waiting))
@@ -1449,6 +1463,7 @@ class Manager(tk.Tk):
         if state:
             self.require_menu()
             self.local=restore(self.local,state)
+            self.exit_watch=None
             self.host_prompt=self.host_confirmed=None
             self.reload_pending=None
             self.transfer.clear()
@@ -1494,11 +1509,17 @@ class Manager(tk.Tk):
             self.note='Open Conquest and load "'+name+'". Joint Command will verify the save.'
             self.render()
 
+    def returning_only(self):
+        request=self.transfer.active
+        return bool(request and self.role=='host' and self.round_id==request.round_id
+                    and (request.returning or request.last and request.last[0]==8))
+
     def poll_native(self):
         request=self.transfer.active
         if not request:
             return
-        if not self.net.connected or self.role!='host' or self.round_id!=request.round_id or not self.other:
+        if (self.role!='host' or self.round_id!=request.round_id or
+                (not self.net.connected or not self.other) and not self.returning_only()):
             self.transfer.clear()
             return
         # Sandbox replaces manager.game_windows for simulated campaigns.
@@ -1536,6 +1557,10 @@ class Manager(tk.Tk):
                 self.note='Continue manually in GOH. Automatic transfers are off.'
             elif status==8:
                 self.ready='Waiting for the battle result'
+                # A player leaving the scoreboard ends squad observation,
+                # but does not invalidate the saved campaign or its rewards.
+                self.note='Checking the completed GoH save.'
+                self.last_check=0
             elif status==9:
                 self.ready='Returning to the main menu'
             elif status==10:
@@ -1571,18 +1596,21 @@ class Manager(tk.Tk):
             present_results(self)
 
     def maybe_return_prompt(self):
-        if (not self.report or not self.net.connected or self.round_id or self.planner
-                or self.waiting or self.returned or self.recovery or self.preparing):
+        if self.exit_watch and self.exit_watch.finishing and game_windows():
+            return
+        queued=self.role=='host' and self.waiting and not self.net.connected
+        if (not self.report or self.round_id or self.planner or self.returned or self.recovery or self.preparing
+                or (not queued and (not self.net.connected or self.waiting))):
             return_prompt.dismiss(self)
             return
-        if self.prompted_report is self.report or not self.local or not self.snapshot:
+        if self.prompted_report is self.report or not self.local or (not queued and not self.snapshot):
             return
         day=str(self.report.number)
         if self.local.info['playedGames']!=day:
             return
         if self.role=='guest' and (not self.other or self.other.info['playedGames']!=day):
             return
-        if self.role=='host' and self.local.digest!=self.snapshot:
+        if self.role=='host' and not queued and self.local.digest!=self.snapshot:
             return
         self.prompted_report=self.report
         return_prompt.show(self)
@@ -1596,7 +1624,7 @@ class Manager(tk.Tk):
 
     def advance_return(self,now):
         if (not self.returned or not self.detected or self.reviewing or now-self.detected<3
-                or now<self.next_return_check or not self.net.connected or not self.other):
+                or now<self.next_return_check):
             return
         self.next_return_check=now+.5
         battle,state=self.returned
@@ -1620,13 +1648,12 @@ class Manager(tk.Tk):
             if not request.returning:
                 request.finish(self.game_result(battle))
         if not self.return_menu() or (request and request.returning and not request.done):
-            note=('Finish the results in GOH. Joint Command will return to the main menu.'
+            note=('Returning to the GoH main menu. Keep the game open.'
                   if request and request.returning else 'Return to the GOH main menu to finish. You can leave GOH open.')
             if self.note!=note:
                 self.note=note
                 self.render()
             return
-        self.detected=None
         self.transfer.clear()
         self.recover()
 
@@ -1645,12 +1672,23 @@ class Manager(tk.Tk):
         party.check_size(meta,self.party_size)
         expected=meta['players'][1]['personal']['army']
         identity=state.with_name('ally.id')
-        if (not self.other or self.other.info['army']!=expected or
-                (identity.exists() and identity.read_text()!=army_id(self.other))):
+        # The prepared manifest, not continued Steam/relay membership, owns
+        # the result. Legacy rounds without a durable identity need the peer.
+        if self.other is None:
+            if not (meta.get('slot') and meta['format']==4 and identity.is_file()
+                    and re.fullmatch('[0-9a-f]{64}',identity.read_text())
+                    and state.parent.name==self.round_id
+                    and (meta.get('revision') if self.party_size==2 else
+                         len(meta.get('army_ids',()))==self.party_size-1)):
+                self.detected=None
+                raise ValueError('Reconnect the original players to verify this battle.')
+        elif (self.other.info['army']!=expected or
+              (identity.exists() and identity.read_text()!=army_id(self.other))):
             raise ValueError('Ask your original ally to sync their army first.')
         returning,resolved=return_plan(meta,battle.army)
         owners=[]
         if None in resolved:
+            self.detected=None
             self.reviewing=True
             peer=self.other
             try:
@@ -1661,8 +1699,7 @@ class Manager(tk.Tk):
             finally:
                 self.reviewing=False
                 self.render()
-            if (owners is None or self.returned!=(battle,state) or not self.net.connected
-                    or self.other is not peer):
+            if owners is None or self.returned!=(battle,state) or self.other is not peer:
                 return
         self.require_return_menu()
         if not self.result_current(battle):
@@ -1682,7 +1719,7 @@ class Manager(tk.Tk):
             self.local=Save(install(paths[0],self.local.path.parent))
             state.with_name('returned.txt').write_text(str(paths[1]),encoding='utf8')
         self.report=report
-        self.balances=peer_card.amounts(self.local.info,self.rules)
+        self.return_preview(meta)
         self.host_confirmed=self.host_prompt=self.detected=None
         self.prepared_army=self.reload_pending=None
         self.round_id=None
@@ -1692,7 +1729,20 @@ class Manager(tk.Tk):
         self.record=state.with_name('returned.txt')
         self.returned=None
         self.transfer.clear()
-        self.send_return()
+        self.error=''
+        if self.net.connected and (self.other or isinstance(self.net,party.Party)):
+            self.send_return()
+        else:
+            self.ready=''
+            self.note='Battle saved. Reconnect to collect pending rewards.'
+            self.render()
+
+    def return_preview(self,meta):
+        self.balances=peer_card.amounts(self.local.info,self.rules)
+        self.local_stages=ally_roster.deployment(self.local)
+        self.local_unlocks=ally_roster.unlocked(self.local)
+        if not self.report or str(self.report.number)!=self.local.info['playedGames']:
+            self.report=debrief.host_report(meta,self.local)
 
     def resume_return(self):
         """Restore the delivery queue before advertising any new campaign."""
@@ -1715,6 +1765,7 @@ class Manager(tk.Tk):
             if self.party_size>2:
                 self.result_paths=tuple(s.path for s in party.read_returns(record,self.party_size))
             self.local=current
+            self.return_preview(meta)
             self.record,self.waiting=record,path
             self.reload_pending=self.prepared_army=None
             self.returned=self.round_id=self.preparing=None
@@ -1722,18 +1773,22 @@ class Manager(tk.Tk):
             self.transfer.clear()
             self.ready=''
             self.note='Reconnect missing players to finish returning their armies.'
-            if isinstance(self.net,party.Party) and self.net.connected:
-                party.send_returns(self)
+            if self.net.connected and (isinstance(self.net,party.Party) or self.other):
+                self.send_return()
             self.render()
             return
 
     def send_return(self):
+        self.next_delivery=time.monotonic()+15
         if self.party_size>2:
             return party.send_returns(self)
         identity=self.record.with_name('ally.id')
         if identity.exists() and identity.read_text()!=army_id(self.other):
             raise ValueError('Reconnect the original ally and sync the same army to resume.')
-        saved=Save(self.waiting)
+        if self.record.with_name('returns.json').exists():
+            saved=party.read_returns(self.record,2,[self.waiting])[0]
+        else:
+            saved=Save(self.waiting)
         self.remote_stages=ally_roster.deployment(saved)
         self.remote_unlocks=ally_roster.unlocked(saved)
         self.remote_balances=peer_card.amounts(saved.info,self.rules)
@@ -1889,7 +1944,8 @@ class Manager(tk.Tk):
             self.other=None
             self.sent=False
             self.ready=''
-            self.transfer.clear()
+            if not self.returning_only():
+                self.transfer.clear()
             if self.role=='host' and self.round_id:
                 self.ready='Prepared campaign found'
             self.note=('Could not join. ' if joining else 'Disconnected. Rejoin with the host invitation. ')+m['reason']
@@ -2080,7 +2136,7 @@ class Manager(tk.Tk):
             self.note='Battle saved. Build Army when you’re ready.'
         self.render()
         if k=='ready' and self.round_id:
-            self.release_for_battle()
+            self.release_for_battle(completed=m.get('completed',False))
 
     def finish_setup(self):
         if native_runtime.disabled(OUT):
@@ -2094,6 +2150,39 @@ class Manager(tk.Tk):
         else:
             self.native_enabled=native_runtime.available(game_root())
             self.render()
+
+    def poll_results(self,now):
+        if self.exit_watch:
+            watch=self.exit_watch
+            if self.round_id and self.round_id!=watch.round_id:
+                self.exit_watch=None
+            else:
+                watch.poll(now)
+                if watch.done or (not self.round_id and not watch.playing):
+                    self.exit_watch=None
+        if not self.local or self.role!='host':
+            return
+        if self.waiting:
+            if now>=self.next_delivery and self.net.connected and (
+                    self.other or isinstance(self.net,party.Party) and
+                    any(s.roster and s.joined and s.link.connected and
+                        not self.record.with_name(f'delivered-{i}').exists()
+                        for i,s in self.net.seats.items())):
+                self.send_return()
+            return
+        if not self.returned and now>=self.last_check+(1 if self.round_id else 4):
+            self.last_check=now
+            self.resume_return()
+            if self.waiting:
+                return
+            state=active(self.local,OUT)
+            if state:
+                found=self.find_result(state)
+                if found:
+                    self.detect_result(found)
+                else:
+                    self.check_prepared(state)
+        self.advance_return(now)
 
     def poll(self):
         try:
@@ -2140,16 +2229,7 @@ class Manager(tk.Tk):
                 self.error='Waiting for host confirmation. Retrying automatically…'
                 self.sync_due=time.monotonic()+2
                 self.render()
-            if self.local and self.role=='host' and not self.returned and not self.waiting and time.monotonic()>self.last_check+4:
-                self.last_check=time.monotonic()
-                self.resume_return()
-                state=active(self.local,OUT)
-                found=self.find_result(state) if state else None
-                if found:
-                    self.detect_result(found)
-                elif state:
-                    self.check_prepared(state)
-            self.advance_return(time.monotonic())
+            self.poll_results(time.monotonic())
             self.auto_sync(time.monotonic())
             self.maybe_return_prompt()
             if self.net.connected and self.snapshot and not (self.round_id or self.waiting or self.returned or self.recovery):

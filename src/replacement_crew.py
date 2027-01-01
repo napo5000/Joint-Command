@@ -35,6 +35,15 @@ def _local_crew(crew,breed):
         role=path[2].rsplit('/',1)[-1]
         candidates={pair for name,values in crew.items() if name.rsplit('/',1)[-1]==role
                     for pair in values}
+        # Captured variants can suffix a role with a vehicle or weapon ID.
+        # Use the longest locally priced base role in that era only.
+        if not candidates:
+            base=path[2]
+            while '_' in base.rsplit('/',1)[-1]:
+                base=base.rsplit('_',1)[0]
+                if base in crew:
+                    candidates=crew[base]
+                    break
     if len(candidates)==1:
         name,price=next(iter(candidates))
         if price and price>0:

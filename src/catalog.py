@@ -194,10 +194,8 @@ class Resources:
 
     @staticmethod
     def preview_asset(key):
-        if key.startswith('properties/') and key.endswith('.ext'):
-            return True  # Vehicle inventory sizes can override properties.pak.
-        if key.startswith('properties/human/'):
-            return key.endswith(('.ext','.inc'))
+        if key.startswith('properties/') and key.endswith(('.ext','.inc')):
+            return True  # Mounted inventory, crew and supply presets override properties.pak.
         return (key.endswith(('.mdl','.ply','.mtl','.def','.dds','.tga','.inc','.ext')) and
                 (key.removeprefix('entity/').startswith(('humanskin/','-vehicle/','inventory/','[_all_models]/')) or
                  key.startswith(('common/','texture/','_hum/','_vehicle/','_weapon/','_military/'))))

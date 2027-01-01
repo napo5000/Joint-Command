@@ -1,6 +1,6 @@
 # Build Joint Command
 
-For a ready-to-play copy, [download the Windows ZIP](https://github.com/napo5000/Joint-Command/releases/download/v1.15/Joint-Command-1.15.zip).
+For a ready-to-play copy, [download the Windows ZIP](https://github.com/napo5000/Joint-Command/releases/download/v1.19/Joint-Command-1.19.zip).
 
 ## Windows build
 
@@ -16,7 +16,7 @@ Before each release, update `VERSION` in [app_version.py](../src/app_version.py)
 
 The build produces `out\dist\Joint Command.exe` and a versioned download such as `out\dist\Joint-Command-1.01.zip`. The executable keeps its name so the tools inside the ZIP can launch it. When publishing, link the download buttons to the versioned asset and keep a copy named `Joint-Command.zip` for existing links.
 
-The app embeds the DLL in [Runtime](../Runtime), the campaign names and the five images used by [pack_views.py](../src/pack_views.py). The build checks the DLL against [the pinned hash](../src/native_release.py). To compile the DLL yourself, follow the [native build instructions](../native/README.md) first. They include the ReShade revision and C++ tests.
+The app embeds the DLL in [Runtime](../Runtime) and the campaign names. Resource icons, unit cards and 3D previews come from the player's installed game and active mods. The build checks the DLL against [the pinned hash](../src/native_release.py). To compile the DLL yourself, follow the [native build instructions](../native/README.md) first. They include the ReShade revision and C++ tests.
 
 ## Run and test
 

@@ -39,7 +39,9 @@ def show(app):
     body=app.frame(win,pad=20,fill='both',expand=True)
     heading(app,app.label(body,'BATTLE COMPLETE',24,ACCENT,True))
     tk.Frame(body,bg=RULE,height=1).pack(fill='x',pady=app.u(12))
-    app.label(body,'Open Joint Command to edit your army and keep playing.',16,wrap=355)
+    message=('Your rewards are saved. Reconnect in Joint Command to return the other armies.'
+             if getattr(app,'waiting',None) else 'Open Joint Command to edit your army and keep playing.')
+    app.label(body,message,16,wrap=355)
     actions=app.frame(body,fill='x',pady=(app.u(18),0))
     primary=app.button(actions,'Open Joint Command',open_command,True,'right')
     app.button(actions,'Later',win.destroy,side='right')

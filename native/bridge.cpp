@@ -128,6 +128,13 @@ void listenForLobby() {
     }
 }
 
+const char *inviteStatus() {
+    if(inviting()) return "Sending Steam invites...";
+    for(const auto &seat:deployment.team)
+        if(seat.invitee) return "Steam services unavailable. Invite allies through Steam.";
+    return "Invite allies through Steam.";
+}
+
 bool loaded() {
     std::ifstream log(home()/"log/game.log",std::ios::binary);
     std::string line;
@@ -148,7 +155,7 @@ bool loaded() {
 }
 
 void report(Result code,const char *message) {
-    if(code!=Submitting && code!=Lobby) cancelInvites();
+    if(code!=Map && code!=Submitting && code!=Lobby) cancelInvites();
     detail(message);
     InterlockedExchange(&shared->status,code);
     if(code<0 || code==Cancelled || code==Menu) {launch={};confirmation.reset();deployment={};}
@@ -183,21 +190,28 @@ void advance(uint64_t now) {
     if(shared->status==Finished) return;
     if(shared->status==Live || shared->status==Lobby){
         if(inviting() && shared->status==Lobby) {
-            if(!is(currentPage(),0x106de60)) cancelInvites();
+            auto page=currentPage();
+            if(is(page,0x107b420) || campaignPage(page)) cancelInvites();
             else {
-                unsigned sent=0,manual=0;
+                // A temporary overlay can cover page_session during startup.
+                // Keep listening, but only send on the actual lobby page.
+                const bool visible=is(page,0x106de60);
+                unsigned sent=0;
+                std::string manual;
                 for(size_t i=0;i<deployment.team.size();++i) {
-                    switch(invitations[i].poll(now)) {
+                    switch(invitations[i].poll(now,visible)) {
                         case invites::Result::Sent: ++sent; break;
                         case invites::Result::Present: break;
-                        case invites::Result::Manual: ++manual; break;
+                        case invites::Result::Manual:
+                            manual+="P"+std::to_string(i+2)+" "+invitations[i].reason+". ";
+                            break;
                         default: break;
                     }
                 }
                 if(!inviting()) {
-                    if(manual) detail("Check lobby members and invite missing allies through Steam.");
+                    if(!manual.empty()) detail((manual+"Invite manually through Steam.").c_str());
                     else if(!sent) detail("All allies already in the lobby.");
-                    else detail((std::to_string(sent)+" Steam invite(s) sent.").c_str());
+                    else detail((std::to_string(sent)+" Steam invite(s) requested.").c_str());
                 }
             }
         }
@@ -229,13 +243,14 @@ void advance(uint64_t now) {
         launch.since=now;
         report(Loaded,launch.flags & navigation::manualMap ?
                "Select Co-op, choose a map and start the lobby in GOH." : "Conquest loaded");
-        if(launch.flags & navigation::manualMap) listenForLobby();
+        // Subscribe before the co-op toggle or map picker can create the room.
+        listenForLobby();
     }else if(shared->status==Loaded && (launch.flags & navigation::manualMap)){
         // Observe the host's own navigation. Never toggle Co-op, open the
         // picker, bind Confirm or submit the location on this path.
         if(is(top,0x106de60)) {
             if(!loaded()) {report(Handoff,"Campaign changed");return;}
-            report(Lobby,inviting()?"Sending Steam invites...":"Invite allies through Steam.");
+            report(Lobby,inviteStatus());
         }else if(is(top,0x107b420) || now>launch.since+900000 ||
                  (campaignPage(top) && (top!=launch.page || field<Ptr>(top,0x438)!=launch.view))) {
             report(Handoff,"No matching co-op lobby");
@@ -268,7 +283,6 @@ void advance(uint64_t now) {
             return;
         }
         confirmation.reset();
-        listenForLobby();
         if(top!=launch.page || !loaded() || !submitLocation(top,launch.view)){
             report(Handoff,"Confirm the battle in GOH");
             return;
@@ -277,7 +291,7 @@ void advance(uint64_t now) {
         report(Submitting,"Opening the co-op lobby");
     }else if(shared->status==Submitting){
         if(is(top,0x106de60)) {
-            report(Lobby,inviting()?"Sending Steam invites...":"Invite allies through Steam.");
+            report(Lobby,inviteStatus());
         }else if(now>launch.since+90000) report(Handoff,"Check the lobby in GOH");
     }
 }
