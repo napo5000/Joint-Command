@@ -1,6 +1,6 @@
 """Shared release label for the Windows app and its download."""
 
-VERSION = '1.14'
+VERSION = '1.15'
 APP_TITLE = f'Joint Command {VERSION}'
 
 

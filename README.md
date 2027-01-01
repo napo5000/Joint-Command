@@ -1,4 +1,4 @@
-# [Download ZIP](https://github.com/napo5000/Joint-Command/releases/download/v1.14/Joint-Command-1.14.zip)
+# [Download ZIP](https://github.com/napo5000/Joint-Command/releases/download/v1.15/Joint-Command-1.15.zip)
 
 **Joint Command** lets 2–4 friends play one co-op Conquest campaign in *Gates of Hell: Ostfront*. Each player chooses a faction and manages their own army, research and supplies.
 

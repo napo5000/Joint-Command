@@ -56,17 +56,16 @@ class CapacityTests(TestCase):
     def test_custom_limits_and_odd_remainders_are_shared_equally(self):
         self.rules['economy'].update(caps=[51,75,100,125,199],total=401,special=33)
         online=online_rules(self.rules)
-        self.assertEqual(online['economy']['caps'],[25.5,37.5,50,62.5,99.5])
-        self.assertEqual(online['economy']['total'],200.5)
-        self.assertEqual(online['economy']['special'],16.5)
+        self.assertEqual(online['economy']['caps'],[26,38,50,63,100])
+        self.assertEqual(online['economy']['total'],201)
+        self.assertEqual(online['economy']['special'],17)
         self.assertEqual(online_rules(online),online)
         for rules in (self.rules,online):
-            valid=army('usa',('25',1),('70',5),('70',0),('30',0),('1',0))
-            validate_pair(valid,self.guest,rules)
-            with self.assertRaisesRegex(ValueError,'Host stage I.*25.5 CP'):
-                validate_pair(army('usa',('25',1),('1',1)),self.guest,rules)
-            with self.assertRaisesRegex(ValueError,'Ally army.*200.5 CP'):
-                validate_pair(self.host,army('eng',('1',1),('70',0),('70',0),('60',0)),rules)
+            validate_pair(army('usa',('25',1),('1',1)),army('eng',('1',1),('70',0),('70',0),('60',0)),rules)
+            with self.assertRaisesRegex(ValueError,'Host stage I.*26 CP'):
+                validate_pair(army('usa',('25',1),('1',1),('1',1)),self.guest,rules)
+            with self.assertRaisesRegex(ValueError,'Ally army.*201 CP'):
+                validate_pair(self.host,army('eng',('1',1),('1',0),('70',0),('70',0),('60',0)),rules)
 
     def test_shares_use_the_party_count(self):
         self.rules['economy'].update(caps=[90,120,150,180,240],total=900)

@@ -42,8 +42,8 @@ class PartyCampaignTests(TestCase):
     def test_display_only_compaction(self):
         rules=online_rules(self.rules,3)
         cap=rules['economy']['caps'][1]
-        self.assertEqual(display_points(cap),'26.66')
-        self.assertEqual(cap,80/3)
+        self.assertEqual(display_points(cap),'27')
+        self.assertEqual(cap,27)
         self.assertEqual(display_points('95.125000'),'95.125')
         self.assertEqual(display_points('0.999999'),'0.99')
         self.assertEqual(display_points('?'),'?')
@@ -80,7 +80,7 @@ class PartyCampaignTests(TestCase):
                 self.assertEqual(initial_grant(self.host,out,commanders=n),grant)
                 rules=online_rules(self.rules,n)
                 self.assertEqual(online_rules(rules),rules)
-                self.assertEqual(rules['economy']['total'],550/n)
+                self.assertEqual(rules['economy']['total'],{3:184,4:138}[n])
                 self.assertEqual(rules['economy']['caps'][0],60/n)
                 guests=[copy(host) for _ in range(n-1)]
                 validate_party(host,guests,rules)

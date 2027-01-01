@@ -104,9 +104,34 @@ class ProgressionTests(TestCase):
         self.assertEqual(debrief.host_report(self.meta,host).captures,(('gun',1),))
         self.assertEqual(debrief.report(self.guest.info,self.guest.army,guest).captures,())
 
-    def test_mixed_linked_reserve_identifies_affected_commander(self):
-        self.guest.army.parts.append('{Link 0x8033 {0xf002 "gunner"}}')
-        with self.assertRaisesRegex(ValueError,'Commander 2: scout'):
+    def test_deploy_scout_leaves_borrowed_equipment_in_reserve(self):
+        self.guest.army.parts.extend(['{Link 0x8033 {0xf002 "gunner"}}',
+                                      '{Tags "+garrisoned" "player_veh" 0xf002}'])
+        before=self.guest.army.text()
+        battle=self.battle()
+        self.assertEqual(self.guest.army.text(),before)
+        self.assertNotIn('"gunner"',battle.army.text())
+        _,guest=map(Save,split(battle,self.state,self.root,[]))
+        self.assertNotIn('+garrisoned',guest.army.text())
+        self.assertIn('"player_veh"',guest.army.text())
+        self.assertIn(('reserve',0),[r[:2] for r in guest.army.rows])
+        self.assertIn(('scout',2),[r[:2] for r in guest.army.rows])
+
+    def test_only_cross_wave_seats_are_cleared_on_export(self):
+        for save in (self.host,self.guest):
+            save.army.parts.append('{Link 0x8033 {0x8000 "gunner"}}')
+        self.guest.army.rows[2]=('scout',1,' 0x8033')
+        battle=self.battle()
+        self.assertEqual(battle.army.text().count('"gunner"'),1)
+        self.assertEqual(battle.army.text().count('"driver"'),2)
+        host,guest=map(Save,split(battle,self.state,self.root,[]))
+        self.assertNotIn('"gunner"',host.army.text())
+        self.assertIn('"gunner"',guest.army.text())
+        self.assertIn('"gunner"',self.host.army.text())
+
+    def test_unknown_equipment_link_cannot_be_split(self):
+        self.guest.army.parts.append('{Link 0x8000 {0xf002 "tow"}}')
+        with self.assertRaisesRegex(ValueError,'Commander 2: eng_tank'):
             self.battle()
 
     def test_quoted_mod_data_and_high_mission_ids(self):

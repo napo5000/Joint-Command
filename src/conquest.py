@@ -369,14 +369,17 @@ def join_party(host, guests, parent, *, rules, revisions, grant, orders='',nativ
         check(1 in stages, f'Commander {i+1} needs a squad in stage I.')
         check(followups[i] in (None,2,3,4,5), 'Invalid follow-up stage')
         active = {row[0]:row[0] for row in plan if row[i+1]}
-        for group in save.army.groups():
-            if len({stages[j] in active for j in group})>1:
+        # Returned saves can still seat a soldier on equipment in a different
+        # wave or in reserve. Dismount the visitor on the export copy only.
+        waves={unit:active.get(s) for _,s,ids in save.army.rows for unit in refs(ids)}
+        army=save.army.dismounted(lambda human,hull: waves[human]!=waves[hull])
+        for group in army.groups():
+            if len({active.get(stages[j]) for j in group})>1:
                 name=next(save.army.rows[j][0] for j in group if stages[j] in active)
-                raise ValueError(f'Commander {i+1}: {name} is linked to units outside deployment. '
-                                 'In Build Army, move the linked group to reserve or one active stage.')
+                raise ValueError(f'Commander {i+1}: {name} has an unsupported link across deployment stages.')
         originals.extend(i for s in stages if s in active)
-        deployed.append(save.army.subset([active.get(s) for s in stages]))
-        reserve = save.army.subset([None if s in active else s for s in stages])
+        deployed.append(army.subset([active.get(s) for s in stages]))
+        reserve = army.subset([None if s in active else s for s in stages])
         players.append(dict(personal={k:save.info[k] for k in (*PERSONAL,*resources) if k in save.info},
                             reserve=reserve.text()))
     combined = deployed[0]

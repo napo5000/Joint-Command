@@ -45,16 +45,16 @@ class EconomyLimitTests(TestCase):
             rules = json.loads(json.dumps(online_rules(rules, count), allow_nan=False))
             limits = rules['economy']
             self.assertEqual(limits['team_cp']['caps'], [0.3, 5.125])
-            for stage, cap in ((1, '0.3'), (6, '0.75'), (None, '12.375')):
-                exact = Decimal(cap) / count
+            expected_total={2:7,3:5,4:4}[count]
+            expected_second={2:3,3:2,4:2}[count]
+            self.assertEqual(limits['caps'],[1,expected_second])
+            for stage, exact in ((1, 1), (2, expected_second), (6, 1), (None, expected_total)):
                 self.assertTrue(within_cp(limits, exact, stage))
                 self.assertFalse(within_cp(limits, exact + Decimal('0.000001'), stage))
-        self.assertEqual(limits['caps'][0], 0.1)
+        self.assertFalse(within_cp(limits['team_cp'], 1, 1))
         self.assertEqual(display_points(5.125/4), '1.28125')
         self.assertEqual(display_points(1e-7), '0.0000001')
         self.assertEqual(display_points(1e-7/3), '0.000000033')
-        self.assertFalse(within_cp(limits, Decimal('1.7083333333333334'), 2))
-        self.assertTrue(within_cp(limits, Decimal('1.7083333333333333'), 2))
 
     def test_explicit_additional_budget_is_split_returned_and_displayed(self):
         from client import initial_grant, host_budget, planning_save
@@ -122,7 +122,7 @@ class EconomyLimitTests(TestCase):
         # Saved support is preserved outside joint battles. The split cap
         # applies to new placements in the support preview.
         validate_party(roster(('plane', 6), ('plane', 6)), guests, rules)
-        self.assertFalse(within_cp(online_rules(rules, 3)['economy'], 0.5, 6))
+        self.assertTrue(within_cp(online_rules(rules, 3)['economy'], 0.5, 6))
         for stage in (3, 4, 5):
             self.assertFalse(within_cp(rules['economy'], 0, stage))
             with self.assertRaisesRegex(ValueError, 'unavailable'):

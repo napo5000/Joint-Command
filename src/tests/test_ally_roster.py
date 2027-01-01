@@ -23,7 +23,7 @@ class AllyRosterTests(unittest.TestCase):
         self.assertEqual(visible,(2,5))
         self.assertEqual(decode_unlocks([True,0,6,'3']),())
         stages=list(groups(rows,rules,'a',{},visible))
-        self.assertEqual([s[1] for s in stages],['3/20.5','0/32','10/39','0+?/45','0/55','1 unit'])
+        self.assertEqual([s[1] for s in stages],['3/21','0/32','10/39','0+?/45','0/55','1 unit'])
         self.assertEqual(len(stages[2][2]),2)
         self.assertEqual(stages[-1][2],[('scout',{'cp':3})])
         self.assertEqual(decode([]),())

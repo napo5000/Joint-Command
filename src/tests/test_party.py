@@ -90,7 +90,7 @@ class PartyTests(unittest.TestCase):
         for i,a in enumerate(self.apps):
             self.assertEqual((a.party_size,a.seat),(n,i))
             self.assertEqual(len(a.party_members()),n)
-            self.assertAlmostEqual(a.rules['economy']['total'],550/n)
+            self.assertEqual(a.rules['economy']['total'],{2:275,3:184,4:138}[n])
         return host
 
     def ready(self,app):

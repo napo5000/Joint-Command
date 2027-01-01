@@ -54,17 +54,19 @@ class FractionalCPTests(TestCase):
         self.assertEqual(Builder(self.roster('leader','small'),self.rules).used(),0)
         validate_pair(self.roster('leader','small'),self.roster(),self.rules)
 
-    def test_three_commanders_cannot_borrow_a_rounded_third(self):
-        self.units['over'] = dict(cp=10/3)
+    def test_three_commanders_can_use_the_whole_rounded_share(self):
+        rules=online_rules(self.rules,3)
+        self.units['full'] = dict(cp=4)
+        full=self.roster('full')
+        validate_party(full,[full,full],rules)
+        self.assertEqual(Builder(full,rules).used(1),4)
         with self.assertRaisesRegex(ValueError,'stage I'):
-            validate_party(self.roster('over'),[self.roster(),self.roster()],self.rules)
-        self.units['under'] = dict(cp=3.333333333333333)
-        validate_party(self.roster('under'),[self.roster(),self.roster()],self.rules)
+            validate_party(self.roster('full','tiny'),[full,full],rules)
 
     def test_support_and_host_only_prices(self):
         self.units['support'] = dict(cp=0.1, sp='1')
         b = Builder(self.roster(),online_rules(self.rules),testing=True)
-        b.army.rows = [('support',6,' 0x8001')]*4
+        b.army.rows = [('support',6,' 0x8001')]*9
         b.fits('support',6)
         b.army.rows.append(('support',6,' 0x8002'))
         with self.assertRaisesRegex(ValueError,'Support CP'):
@@ -72,7 +74,7 @@ class FractionalCPTests(TestCase):
         self.rules['host_cp'] = {'a':{'saved':1.225}}
         validate_pair(self.roster('saved'),self.roster(),self.rules)
 
-    def test_linked_deployment_and_single_row_delivery_charge_exact_costs(self):
+    def test_deployment_and_delivery_charge_only_the_selected_card(self):
         fixture = test_squad_share.SquadTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
@@ -80,16 +82,27 @@ class FractionalCPTests(TestCase):
         src,dst = a.planner.model,b.planner.model
         fixture.rules['captures'] = {'t3476_40':dict(cp=0.1),'crew':dict(cp=0.2)}
         src.draft.army = src.army.combine(trophy())
-        # A linked pair still deploys together inside one army.
         src.units.update(fixture.rules['captures'])
-        src.economy['caps'][0] = 10.2999
+        src.army.parts.append('{Tags "+garrisoned" "player_veh" 0xf045}')
+        before=src.army.text()
+        src.economy['caps'][0] = 10.0999
         with self.assertRaisesRegex(ValueError,'Stage CP'):
             src.move(4,1)
-        self.assertEqual([r[1] for r in src.army.rows[-2:]],[0,0])
-        src.economy['caps'][0] = 10.3
+        self.assertEqual(src.army.text(),before)
+        self.assertFalse(src.history)
+        src.economy['caps'][0] = 10.1
+        src.move(4,1)
+        self.assertEqual([r[1] for r in src.army.rows[-2:]],[1,0])
+        self.assertEqual(src.used(1),Decimal('10.1'))
+        self.assertNotIn('+garrisoned',src.army.text())
+        self.assertIn('boots',src.army.text())
+        src.undo()
+        self.assertEqual(src.army.text(),before)
+        src.economy['caps'][0] = 10.2
         src.move(5,1)
-        self.assertEqual(src.used(1),Decimal('10.3'))
-        # A transfer dismounts the crew and only charges for the vehicle.
+        self.assertEqual([r[1] for r in src.army.rows[-2:]],[0,1])
+        self.assertEqual(src.used(1),Decimal('10.2'))
+        # The transfer only charges for the vehicle.
         for total in (12.0999,12.1):
             dst.economy['total'] = total
             send(a,a.planner,4,fixture.out)

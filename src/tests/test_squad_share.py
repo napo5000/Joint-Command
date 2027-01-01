@@ -64,6 +64,38 @@ class SquadTests(TestCase):
         self.rules['economy']['caps']=[60]*5
         validate_pair(src.draft,dst.draft,self.rules)
 
+    def test_move_vehicle_or_visiting_squad_keeps_the_other_card_and_own_driver(self):
+        from planner import Planner
+        planner=self.a.planner
+        src=planner.model
+        src.army.rows[2]=('scout',1,' 0x8033')
+        src.army.parts.extend(['{Link 0x8033 {0x8000 "gunner"}}',
+                               '{Tags "+garrisoned" "player_veh" 0x8000}'])
+        before=src.army.text()
+        src.move(0,1)
+        self.assertFalse(src.history)
+        self.assertEqual(src.army.text(),before)
+        for index,stage,expected in [(0,0,[0,0,1,6]),(2,0,[1,0,0,6]),(2,2,[1,0,2,6])]:
+            with self.subTest(index=index,stage=stage):
+                planner.selected=('stage',index)
+                Planner.move(planner,stage)
+                self.assertEqual([row[1] for row in src.army.rows],expected)
+                self.assertNotIn('"gunner"',src.army.text())
+                self.assertIn('{Link 0x8001 {0x8000 "driver"}}',src.army.text())
+                self.assertIn('+garrisoned',src.army.text())
+                self.assertIn('item "ammo"',src.army.text())
+                src.undo()
+                self.assertEqual(src.army.text(),before)
+
+    def test_unknown_link_does_not_move_or_partially_dismount(self):
+        src=self.a.planner.model
+        src.army.parts.extend(['{Link 0x8033 {0x8000 "gunner"}}','{Link 0x8000 {0xf002 "tow"}}'])
+        before=src.army.text()
+        with self.assertRaisesRegex(ValueError,'safely detach'):
+            src.move(0,0)
+        self.assertFalse(src.history)
+        self.assertEqual(src.army.text(),before)
+
     def test_reject(self):
         for cause in ('limit','decline','closed'):
             with self.subTest(cause=cause):

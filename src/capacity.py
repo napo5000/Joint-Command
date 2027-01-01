@@ -32,19 +32,16 @@ def unit_cp(unit, name):
 
 
 def within_cp(economy, used, stage=None):
-    """Compare against the undivided team cap to avoid rounded thirds."""
-    team = economy.get('team_cp')
-    limits = team or economy
-    count = economy.get('commanders', COMMANDERS) if team else 1
+    """Use the displayed personal allowance, keeping unit costs exact."""
     if stage is None:
-        cap = limits['total']
+        cap = economy['total']
     elif stage == 6:
-        cap = limits.get('special', 0)
-    elif 1 <= stage <= len(limits['caps']):
-        cap = limits['caps'][stage-1]
+        cap = economy.get('special', 0)
+    elif 1 <= stage <= len(economy['caps']):
+        cap = economy['caps'][stage-1]
     else:
         return False
-    return Decimal(str(used)) * count <= Decimal(str(cap))
+    return Decimal(str(used)) <= Decimal(str(cap))
 
 
 def display_cp(value):
@@ -56,9 +53,7 @@ def display_cp(value):
 
 
 def display_points(value):
-    """Fit recurring shares into the UI without rounding up spendable points."""
-    # Fractional CP caps are JSON numbers. Preserve short terminating shares
-    # (e.g. 5.125 / 4), while keeping the existing compact resource display.
+    """Keep short fractional mod values and compact long resource amounts."""
     text=display_cp(value) if type(value) is float else str(value)
     whole,_,fraction=text.partition('.')
     fraction=fraction.rstrip('0')
@@ -91,9 +86,7 @@ def online_rules(rules, commanders=None):
     def share(value):
         if type(value) not in (int, float) or value < 0 or (type(value) is float and not isfinite(value)):
             raise ValueError('Invalid campaign CP limit.')
-        # JSON-compatible preview. Admission uses the original team limit.
-        part = Decimal(str(value)) / commanders
-        return int(part) if part == int(part) else float(part)
+        return int(resource_share(value, commanders))
     economy = dict(base, team_cp=team, caps=[share(cp) for cp in team['caps']], total=share(team['total']))
     if commanders != COMMANDERS:
         economy['commanders']=commanders

@@ -258,27 +258,22 @@ class Builder:
         return mp,ap
 
     def move(self,index,stage):
-        group=self.army.group(index)
-        previous=self.army.rows
-        check(self.testing or all(previous[i][1]!=6 for i in group),'Special call-ins stay in their original slot.')
-        if all(previous[i][1]==stage for i in group):
+        index=range(len(self.army.rows))[index]
+        key,previous,ids=self.army.rows[index]
+        check(self.testing or previous!=6,'Special call-ins stay in their original slot.')
+        if previous==stage:
             return
-        moved=previous.copy()
-        for i in group:
-            key,_,ids=previous[i]
-            moved[i]=(key,stage,ids)
         if stage:
-            # Check research against the current roster. A proposed stage
-            # must not count as evidence that it has already been unlocked.
-            for i in group:
-                check(refs(moved[i][2]),'No surviving members. Resupply or sell this squad.')
-                self.fits(moved[i][0],stage,i)
-            if len(group)>1:
-                extra=sum(unit_cp(self.units[key],key) for key,wave,_ in
-                          (previous[i] for i in group) if wave!=stage)
-                check(within_cp(self.economy,self.used(stage)+extra,stage),'Stage CP limit exceeded.')
+            check(refs(ids),'No surviving members. Resupply or sell this squad.')
+            self.fits(key,stage,index)
+        # A soldier can finish a battle operating another card's gun. Move
+        # only the selected card, preserving seats occupied by its own crew.
+        moved=self.army.separate(index)
+        check(len(moved.group(index))==1,'Cannot safely detach this unit from its linked equipment.')
+        moved.rows=self.army.rows.copy()
+        moved.rows[index]=(key,stage,ids)
         self.checkpoint()
-        self.army.rows=moved
+        self.draft.army=moved
 
     def refund(self,index):
         key,stage,ids=self.army.rows[index]
@@ -291,8 +286,7 @@ class Builder:
         return sale_credit(self.army,index,unit,self.economy)
 
     def _remove(self,index):
-        # A captured vehicle can have a separate crew row. Break its seating
-        # links only on dismissal, keeping the other row and its equipment.
+        # Keep any visiting soldiers and their equipment in the army.
         index=range(len(self.army.rows))[index]
         source=self.army.separate(index)
         kept=source.subset([None if i==index else row[1] for i,row in enumerate(source.rows)])
